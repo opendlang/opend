@@ -248,7 +248,7 @@ in (atomicValueIsProperlyAligned(val))
 }
 
 /**
-* Atomically performs and AND operation between `mod` and the value referenced by `val` and returns the value `val` held previously.
+* Atomically performs an AND operation between `mod` and the value referenced by `val` and returns the value `val` held previously.
 * This operation is both lock-free and atomic.
 *
 * Params:
@@ -274,7 +274,7 @@ in (atomicValueIsProperlyAligned(val))
 }
 
 /**
-* Atomically performs and OR operation between `mod` and the value referenced by `val` and returns the value `val` held previously.
+* Atomically performs an OR operation between `mod` and the value referenced by `val` and returns the value `val` held previously.
 * This operation is both lock-free and atomic.
 *
 * Params:
@@ -300,7 +300,7 @@ in (atomicValueIsProperlyAligned(val))
 }
 
 /**
-* Atomically performs and XOR operation between `mod` and the value referenced by `val` and returns the value `val` held previously.
+* Atomically performs a XOR operation between `mod` and the value referenced by `val` and returns the value `val` held previously.
 * This operation is both lock-free and atomic.
 *
 * Params:
@@ -1480,7 +1480,7 @@ struct Atomic(T)
     {
         store(val);
     }
-    
+
     /**
      * Atomically load the current value.
      *
