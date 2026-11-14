@@ -1,0 +1,35 @@
+{
+    "name": "dyaml",
+    "description": "YAML parser and emitter",
+    "authors": [
+        "Ferdinand Majerech",
+        "Cameron \"Herringway\" Ross"
+    ],
+    "license": "BSL-1.0",
+    "homepage": "https://github.com/dlang-community/D-YAML",
+    "copyright": "Copyright © 2011-2018, Ferdinand Majerech",
+    "configurations": [
+        { "name": "library"  },
+        {
+            "name": "widemark",
+            "versions": ["widemark"]
+         },
+        { "name": "unittest" },
+        {
+            "name": "unittest-dip1000",
+            "dflags": [ "-preview=dip1000" ]
+        }
+    ],
+    "subPackages": [
+        "examples/constructor",
+        "examples/getting_started",
+        "examples/representer",
+        "examples/resolver",
+        "examples/tojson",
+        "examples/tokens",
+        "examples/yaml_bench",
+        "examples/yaml_gen",
+        "examples/yaml_stats",
+        "testsuite"
+    ]
+}
