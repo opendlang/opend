@@ -1081,8 +1081,8 @@ else version (Darwin)
         int     si_status;
         void*   si_addr;
         sigval  si_value;
-        int     si_band;
-        uint[7] pad;
+        c_long  si_band;
+        c_ulong[7] pad;
     }
 
     enum SI_USER    = 0x10001;
