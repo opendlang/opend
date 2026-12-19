@@ -109,6 +109,18 @@ runs:
       shell: bash
       run: echo "LD_LIBRARY_PATH=" >> $GITHUB_ENV
 
+    - name: Install lit
+      shell: bash
+      run: |
+        set -euxo pipefail
+        python3 --version
+        if [[ '${{ runner.os }}' == 'macOS' ]]; then
+          sudo xcode-select -s "/Applications/Xcode_16.app"
+          brew install python-setuptools
+        else
+          python3 -m pip install --user setuptools wheel
+        fi
+
     # the druntime tests require GNU make
     - name: 'Windows: Make sure GNU make is installed'
       if: runner.os == 'Windows'
