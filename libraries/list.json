@@ -159,6 +159,10 @@
 			"repository": "https://github.com/opendlang/d",
 			"branch": "main",
 			"sourceDirectory": "source"
-		}
+		},
+        {
+            "repository": "https://github.com/dlang-community/D-YAML",
+            "sourceDirectory": "source"
+        }
 	]
 }

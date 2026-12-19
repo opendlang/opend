@@ -1359,11 +1359,11 @@ class Widget : ReflectableProperties {
 			return WidgetBackground(widget.backgroundColor_);
 		}
 
-		private static OperatingSystemFont fontCached_;
+		private static OperatingSystemFont[TypeInfo] fontCached_;
 		private OperatingSystemFont fontCached() {
-			if(fontCached_ is null)
-				fontCached_ = font();
-			return fontCached_;
+			if(typeid(this) !in fontCached_)
+				fontCached_[typeid(this)] = font();
+			return fontCached_[typeid(this)];
 		}
 
 		/++
@@ -2487,6 +2487,29 @@ class Widget : ReflectableProperties {
 		return rect;
 	}
 
+	version(win32_widgets) {
+		string getWin32WindowText() {
+			wchar[4096] bufferstack;
+			wchar[] buffer;
+			auto len = GetWindowTextLength(hwnd);
+			if(len < bufferstack.length)
+				buffer = bufferstack[0 .. len + 1];
+			else
+				buffer = new wchar[](len + 1);
+
+			auto l = GetWindowTextW(hwnd, buffer.ptr, cast(int) buffer.length);
+			if(l >= 0)
+				return makeUtf8StringFromWindowsString(buffer[0 .. l]);
+			else
+				return null;
+		}
+
+		void setWin32WindowText(string s) {
+			WCharzBuffer bfr = WCharzBuffer(s, WindowsStringConversionFlags.convertNewLines);
+			SetWindowTextW(hwnd, bfr.ptr);
+		}
+	}
+
 
 	// FIXME: I kinda want to hide events from implementation widgets
 	// so it just catches them all and stops propagation...
@@ -3162,16 +3185,16 @@ class FreeEntrySelection : ComboboxBase {
 	}
 
 	string content() {
-		version(win32_widgets)
-			assert(0, "not implemented");
-		else version(custom_widgets)
+		version(win32_widgets) {
+			return getWin32WindowText();
+		} else version(custom_widgets)
 			return lineEdit.content;
 		else static assert(0);
 	}
 
 	void content(string s) {
 		version(win32_widgets)
-			assert(0, "not implemented");
+			setWin32WindowText(s);
 		else version(custom_widgets)
 			lineEdit.content = s;
 		else static assert(0);
@@ -4862,6 +4885,13 @@ private static auto widgetFor(alias tt, P)(P* valptr, Widget parent, out void de
 				};
 				updateWidgetFromData();
 				return dds;
+			} else static if(is(typeof(tt) == Color)) {
+				import arsd.minigui_addons.color_dialog;
+				auto w = new ColorPickerButton(displayName, parent);
+				updateWidgetFromData = () { w.currentValue = *valptr; };
+				updateDataFromWidget = () { *valptr = w.currentValue; };
+				updateWidgetFromData();
+				return w;
 			} else static if(is(typeof(tt) == bool)) {
 				auto box = new Checkbox(displayName, parent);
 				updateWidgetFromData = () { box.isChecked = *valptr; };
@@ -9392,12 +9422,12 @@ class Window : Widget {
 	/++
 
 	+/
-	MessageBoxButton messageBox(string title, string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
+	Future!MessageBoxButton messageBox(string title, string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
 		return .messageBox(this, title, message, style, icon);
 	}
 
 	/// ditto
-	int messageBox(string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
+	Future!MessageBoxButton messageBox(string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
 		return messageBox(null, message, style, icon);
 	}
 
@@ -11633,13 +11663,17 @@ class MainWindow : Window {
 
 	Note that you can call this function multiple times and it will add the items in order to the given items.
 
+		History:
+			The overload that takes a class or interface was changed to return the passed object on May 31, 2026.
+			This lets you pass an anonymous class object and retain a reference for calling the methods programmatically if you want.
 	+/
 	void setMenuAndToolbarFromAnnotatedCode(T)(ref T t) if(!is(T == class) && !is(T == interface)) {
 		setMenuAndToolbarFromAnnotatedCode_internal(t);
 	}
 	/// ditto
-	void setMenuAndToolbarFromAnnotatedCode(T)(T t) if(is(T == class) || is(T == interface)) {
+	T setMenuAndToolbarFromAnnotatedCode(T)(T t) if(is(T == class) || is(T == interface)) {
 		setMenuAndToolbarFromAnnotatedCode_internal(t);
+		return t;
 	}
 	void setMenuAndToolbarFromAnnotatedCode_internal(T)(ref T t) {
 		auto menuBar = this.menuBar is null ? new MenuBar() : this.menuBar;
@@ -12234,8 +12268,10 @@ class MenuBar : Widget {
 		version(win32_widgets) {
 			AppendMenuW(handle, MF_STRING | MF_POPUP, cast(UINT) item.handle, toWstringzInternal(item.label));
 		} else version(custom_widgets) {
-			mbItem.defaultEventHandlers["mousedown"] = (Widget e, Event ev) {
-				item.popup(mbItem);
+			mbItem.defaultEventHandlers["mousedown"] = (Widget e, Event evb) {
+				auto ev = cast(MouseDownEvent) evb;
+				if(ev.button == MouseButton.left)
+					item.popup(mbItem);
 			};
 		} else static assert(false);
 
@@ -13725,7 +13761,7 @@ class Button : MouseActivatedWidget {
 		If true, this button will emit trigger events on double (and other quick events, if added) click events as well as on normal single click events.
 
 		History:
-			Added July 2, 2021
+			Added July 2, 2021, defaulting to `false`. On July 5, 2026 (v13.0), I decided to change the default to `true`, so all clicks on the button will trigger it by default. If you want to get the old behavior back, either override the double click event or set `triggersOnMultiClick = false` *after* you call the super constructor.
 	+/
 	public bool triggersOnMultiClick;
 
@@ -13739,8 +13775,7 @@ class Button : MouseActivatedWidget {
 	void label(string l) {
 		label_ = l;
 		version(win32_widgets) {
-			WCharzBuffer bfr = WCharzBuffer(l);
-			SetWindowTextW(hwnd, bfr.ptr);
+			setWin32WindowText(l);
 		} else version(custom_widgets) {
 			redraw();
 		}
@@ -13804,6 +13839,7 @@ class Button : MouseActivatedWidget {
 			of March 28, 2022 iff you provide a manifest file to opt into common controls v6.
 	+/
 	this(string label, Widget parent) {
+		triggersOnMultiClick = true;
 		this(ImageLabel(label), parent);
 	}
 
@@ -14196,8 +14232,7 @@ class TextLabel : Widget {
 	void label(string l) {
 		label_ = l;
 		version(win32_widgets) {
-			WCharzBuffer bfr = WCharzBuffer(l);
-			SetWindowTextW(hwnd, bfr.ptr);
+			setWin32WindowText(l);
 		} else version(custom_widgets)
 			redraw();
 	}
@@ -15106,19 +15141,7 @@ abstract class EditableTextWidget : Widget {
 		if(useCustomWidget) {
 			return textLayout.getTextString();
 		} else version(win32_widgets) {
-			wchar[4096] bufferstack;
-			wchar[] buffer;
-			auto len = GetWindowTextLength(hwnd);
-			if(len < bufferstack.length)
-				buffer = bufferstack[0 .. len + 1];
-			else
-				buffer = new wchar[](len + 1);
-
-			auto l = GetWindowTextW(hwnd, buffer.ptr, cast(int) buffer.length);
-			if(l >= 0)
-				return makeUtf8StringFromWindowsString(buffer[0 .. l]);
-			else
-				return null;
+			return getWin32WindowText();
 		}
 
 		assert(0);
@@ -15141,8 +15164,7 @@ abstract class EditableTextWidget : Widget {
 
 			redraw();
 		} else version(win32_widgets) {
-			WCharzBuffer bfr = WCharzBuffer(s, WindowsStringConversionFlags.convertNewLines);
-			SetWindowTextW(hwnd, bfr.ptr);
+			setWin32WindowText(s);
 		}
 	}
 
@@ -15230,7 +15252,7 @@ abstract class EditableTextWidget : Widget {
 	static class Style : Widget.Style {
 		override WidgetBackground background() {
 			if(widget.dynamicState & DynamicState.invalid) {
-				return WidgetBackground(Color(0xff, 0xcc, 0xcc));
+				return WidgetBackground(WidgetPainter.visualTheme.widgetInvalidColor);
 			} else {
 				return WidgetBackground(WidgetPainter.visualTheme.widgetBackgroundColor);
 			}
@@ -15924,6 +15946,8 @@ private class GenericListViewWidgetInner : Widget {
 class MessageBox : Dialog {
 	private string message;
 	MessageBoxButton buttonPressed = MessageBoxButton.None;
+	private Future!MessageBoxButton futureToBeReturned;
+
 	/++
 
 		History:
@@ -15942,6 +15966,8 @@ class MessageBox : Dialog {
 	this(Window originator, string title, string message, string[] buttons = ["OK"], MessageBoxButton[] buttonIds = [MessageBoxButton.OK]) {
 		message = message.stripRightInternal;
 		int mainWidth;
+
+		this.futureToBeReturned = new Future!MessageBoxButton();
 
 		// estimate longest line
 		int count;
@@ -15978,6 +16004,7 @@ class MessageBox : Dialog {
 			button.addEventListener(EventType.triggered, ((size_t idx) { return () {
 				this.buttonPressed = buttonIds[idx];
 				win.close();
+				futureToBeReturned.fulfillWith(this.buttonPressed);
 			}; })(idx));
 
 			if(idx == 0)
@@ -16040,19 +16067,19 @@ enum MessageBoxButton {
 
 	Returns: the button pressed.
 +/
-MessageBoxButton messageBox(string title, string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
+Future!MessageBoxButton messageBox(string title, string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
 	return messageBox(null, title, message, style, icon);
 }
 
 /// ditto
-int messageBox(string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
+Future!MessageBoxButton messageBox(string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
 	return messageBox(null, null, message, style, icon);
 }
 
 /++
 
 +/
-MessageBoxButton messageBox(Window originator, string title, string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
+Future!MessageBoxButton messageBox(Window originator, string title, string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
 	version(win32_widgets) {
 		WCharzBuffer t = WCharzBuffer(title);
 		WCharzBuffer m = WCharzBuffer(message);
@@ -16073,15 +16100,17 @@ MessageBoxButton messageBox(Window originator, string title, string message, Mes
 			case Warning: type |= MB_ICONWARNING; break;
 			case Error: type |= MB_ICONERROR; break;
 		}
+		auto future = new Future!MessageBoxButton;
 		switch(MessageBoxW(originator is null ? null : originator.win.hwnd, m.ptr, t.ptr, type)) {
-			case IDOK: return MessageBoxButton.OK;
-			case IDCANCEL: return MessageBoxButton.Cancel;
-			case IDTRYAGAIN, IDRETRY: return MessageBoxButton.Retry;
-			case IDYES: return MessageBoxButton.Yes;
-			case IDNO: return MessageBoxButton.No;
-			case IDCONTINUE: return MessageBoxButton.Continue;
-			default: return MessageBoxButton.None;
+			case IDOK: future.fulfillWith(MessageBoxButton.OK); break;
+			case IDCANCEL: future.fulfillWith(MessageBoxButton.Cancel); break;
+			case IDTRYAGAIN, IDRETRY: future.fulfillWith(MessageBoxButton.Retry); break;
+			case IDYES: future.fulfillWith(MessageBoxButton.Yes); break;
+			case IDNO: future.fulfillWith(MessageBoxButton.No); break;
+			case IDCONTINUE: future.fulfillWith(MessageBoxButton.Continue); break;
+			default: future.fulfillWith(MessageBoxButton.None); break;
 		}
+		return future;
 	} else {
 		string[] buttons;
 		MessageBoxButton[] buttonIds;
@@ -16113,15 +16142,14 @@ MessageBoxButton messageBox(Window originator, string title, string message, Mes
 			break;
 		}
 		auto mb = new MessageBox(originator, title, message, buttons, buttonIds);
-		EventLoop el = EventLoop.get;
-		el.run(() { return !mb.win.closed; });
-		return mb.buttonPressed;
+
+		return mb.futureToBeReturned;
 	}
 
 }
 
 /// ditto
-int messageBox(Window originator, string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
+Future!MessageBoxButton messageBox(Window originator, string message, MessageBoxStyle style = MessageBoxStyle.OK, MessageBoxIcon icon = MessageBoxIcon.None) {
 	return messageBox(originator, null, message, style, icon);
 }
 
@@ -18992,6 +19020,7 @@ abstract class BaseVisualTheme {
 	+/
 	abstract Color windowBackgroundColor();
 	abstract Color widgetBackgroundColor();
+	abstract Color widgetInvalidColor();
 	abstract Color foregroundColor();
 	abstract Color lightAccentColor();
 	abstract Color darkAccentColor();
@@ -19099,6 +19128,7 @@ abstract class VisualTheme(CRTP) : BaseVisualTheme {
 mixin template Beautiful95Theme() {
 	override Color windowBackgroundColor() { return Color(212, 212, 212); }
 	override Color widgetBackgroundColor() { return Color.white; }
+	override Color widgetInvalidColor() { return Color(0xff, 0xcc, 0xcc); }
 	override Color foregroundColor() { return Color.black; }
 	override Color darkAccentColor() { return Color(172, 172, 172); }
 	override Color lightAccentColor() { return Color(223, 223, 223); }
@@ -19111,15 +19141,18 @@ mixin template Beautiful95Theme() {
 mixin template DefaultLightTheme() {
 	override Color windowBackgroundColor() { return Color(232, 232, 232); }
 	override Color widgetBackgroundColor() { return Color.white; }
+	override Color widgetInvalidColor() { return Color(0xff, 0xcc, 0xcc); }
 	override Color foregroundColor() { return Color.black; }
 	override Color darkAccentColor() { return Color(172, 172, 172); }
 	override Color lightAccentColor() { return Color(223, 223, 223); }
 	override Color selectionForegroundColor() { return Color.white; }
 	override Color selectionBackgroundColor() { return Color(0, 0, 128); }
 	override OperatingSystemFont defaultFont(int dpi) {
-		version(Windows)
-			return new OperatingSystemFont("Segoe UI");
-		else static if(UsingSimpledisplayCocoa) {
+		version(Windows) {
+			auto f = new OperatingSystemFont("Segoe UI", 12);
+			f.scaleFontInfoWithDpi(dpi);
+			return f;
+		} else static if(UsingSimpledisplayCocoa) {
 			return (new OperatingSystemFont()).loadDefault;
 		} else {
 			// FIXME: undo xft's scaling so we don't end up double scaled
@@ -19132,15 +19165,18 @@ mixin template DefaultLightTheme() {
 mixin template DefaultDarkTheme() {
 	override Color windowBackgroundColor() { return Color(64, 64, 64); }
 	override Color widgetBackgroundColor() { return Color.black; }
+	override Color widgetInvalidColor() { return Color(0xff, 0xcc, 0xcc); }
 	override Color foregroundColor() { return Color.white; }
 	override Color darkAccentColor() { return Color(20, 20, 20); }
 	override Color lightAccentColor() { return Color(80, 80, 80); }
 	override Color selectionForegroundColor() { return Color.white; }
 	override Color selectionBackgroundColor() { return Color(128, 0, 128); }
 	override OperatingSystemFont defaultFont(int dpi) {
-		version(Windows)
-			return new OperatingSystemFont("Segoe UI", 12);
-		else static if(UsingSimpledisplayCocoa) {
+		version(Windows) {
+			auto f = new OperatingSystemFont("Segoe UI", 12);
+			f.scaleFontInfoWithDpi(dpi);
+			return f;
+		} else static if(UsingSimpledisplayCocoa) {
 			return (new OperatingSystemFont()).loadDefault;
 		} else {
 			return new OperatingSystemFont("DejaVu Sans", 9 * dpi / 96);

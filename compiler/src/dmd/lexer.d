@@ -2066,6 +2066,9 @@ class Lexer
         case 'a': .. case 'z':
         case 'A': .. case 'Z':
 
+            import dmd.errors;
+            verboseWithTag("upstreamCompatibility", start, "use of $ident in interpolation will silently do different thing with upstream compiler");
+
             // always put the string part in first
             token.appendInterpolatedPart(stringbuffer);
             stringbuffer.setsize(0);

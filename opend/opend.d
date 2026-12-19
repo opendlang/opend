@@ -43,9 +43,9 @@ string[] testRunnerBuildArgs(string[] userArgs) {
 	return args;
 }
 
-string preferredCompiler;
-bool devCompiler;
-bool timeBuilds;
+__gshared string preferredCompiler;
+__gshared bool devCompiler;
+__gshared bool timeBuilds;
 
 int main(string[] args) {
 	// maybe override the normal config files
@@ -265,9 +265,18 @@ struct Commands {
 		return run(["-g", "-unittest=explicit", "-main", "-checkaction=context"] ~ extraBuildArgs ~ args, null);
 	}
 
-	/// Performs quick syntax and semantic tests, without performing code generation
+	/// Performs quick syntax and semantic tests, without performing code generation.
 	int check(string[] args, string[] extraBuildArgs) {
 		return build(args ~ ["-o-"], extraBuildArgs);
+	}
+
+	/// Performs quick syntax and semantic tests, without performing code generation, for Windows, Mac, and Linux at once.
+	int crossCheck(string[] args, string[] extraBuildArgs) {
+		int ret = 0;
+		import std.parallelism;
+		foreach(t; parallel(["linux", "mac", "windows"]))
+			ret |= build(args ~ ["-o-", "--target=" ~ t], extraBuildArgs);
+		return ret;
 	}
 
 	/// Does a debug build with the given arguments
@@ -301,6 +310,9 @@ struct Commands {
 		argsToKeep.reserve(args.length);
 
 		int warnAboutXpack(string which) {
+			foreach(arg; args)
+				if(arg == "-o-")
+					return 0;
 			import std.path, std.file;
 			if(!std.file.exists(getXpackPath() ~ "opend-latest-" ~ which)) {
 				import std.stdio;
@@ -700,8 +712,118 @@ struct Commands {
 	}
 
 	/// Watches for changes to its source and attempts to automatically recompile and restart the application (if compatible)
-	version(none)
 	int watch(string[] args, string[] extraBuildArgs) {
+		/+
+			Want to:
+				* start the watch server
+				* run the compiler, with it aware of the watch server... -makedeps=filename
+				* the compiler tells it every file it read while building
+				* on change of those files, the watch server terminates the running program (via SIGTERM on linux, how on Windows? GenerateConsoleCtrlEvent?), recompiles, and restarts
+				* additionally, programs can register some other events such as to refresh the browser, reload css, etc.
+
+			EVENTS:
+				post file list
+		+/
+
+		args = extraBuildArgs ~ args;
+
+		auto oe = getOutputExecutable(args);
+		auto depsFile = oe.exe ~ ".deps";
+
+		import arsd.core;
+
+		ExternalProcess runningProgram;
+		DirectoryWatcher recompileWatcher;
+		bool recompilePending;
+
+		int recompile() {
+
+			if(recompileWatcher) {
+				recompileWatcher.dispose();
+			}
+
+
+			if(auto err = build(oe.buildArgs, ["-makedeps=" ~ depsFile])) {
+				return err;
+			}
+
+			// dmd only put out the makedeps file if it succeeded so at least one build must actually succeed for us to get started
+			auto deps = std.file.readText(depsFile);
+			import std.string;
+			FilePath[] fileList;
+			foreach(line; deps.splitLines()) {
+				if(line.length > 1 && line[$-1 .. $] == "\\")
+					line = line[0 .. $-2];
+				if(line.length > 2 && line[0 .. 2] == "  ")
+					line = line[2 .. $];
+				else
+					continue; // the output file here i don't care about and it is the only one not indented
+
+				fileList ~= FilePath(line);
+			}
+			if(runningProgram) {
+				version(Posix) {
+					import core.sys.posix.signal;
+					kill(runningProgram.pid, SIGTERM);
+				} else version(Windows) {
+					import core.sys.windows.windows;
+					GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, GetProcessId(runningProgram.handle));
+					// could also EnumWindows and GetWindowThreadProcessId then like PostMessage WM_CLOSE to them
+				}
+				//runningProgram.dispose();
+			}
+
+			recompilePending = false;
+			recompileWatcher = new DirectoryWatcher(fileList, (fn, op) {
+				if(recompilePending)
+					return;
+				recompilePending = true;
+				//writeln("recompiling because of: ", fn);
+				import core.time;
+				// brief pause so if there's other events they will all get consolidated
+				auto timer = new UserModeTimer(50.msecs, () { recompile(); }, false);
+				//getThisThreadEventLoop.onNextTick(() { recompile(); });
+			});
+
+		// when the change event comes in, wait 100ms (just in case several files are being saved by a script) then start the recompile.
+		// then at runtime, watch the assets and template directories to auto-refresh the page
+
+			import arsd.process;
+			import arsd.shell;
+			auto process = new ExternalProcess(
+				FilePath(oe.exe),
+				toNativeProcessArguments([oe.exe] ~ oe.args)
+			);
+			runningProgram = process;
+			process.overrideStdin = inheritableStdin.duplicate;
+			process.overrideStdout = inheritableStdout.duplicate;
+			process.overrideStderr = inheritableStderr.duplicate;
+			process.setEnvironmentWithModifications([
+				"LD_LIBRARY_PATH": getRuntimeLibPath(),
+				"OPEND_WATCH": "true", // FIXME?
+			]);
+			process.oncomplete = (ignored) {
+				auto result = process.waitForCompletion();
+				checkForCrash(result.status, "generated program");
+				// what do we do now?
+			};
+
+			process.start();
+			return 0;
+		}
+
+		if(auto ret = recompile())
+			return ret;
+
+		/+
+		return spawnProcess([oe.exe] ~ oe.args, [
+			"LD_LIBRARY_PATH": getRuntimeLibPath()
+		]).wait.checkForCrash("generated program");
+		+/
+
+		getThisThreadEventLoop.run();
+
+
 		// FIXME
 		return 1;
 	}

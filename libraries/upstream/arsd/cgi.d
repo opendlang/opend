@@ -159,16 +159,11 @@ void main() {
 			- The embedded HTTP server will use a single process with a thread pool. (use instead of plain `embedded_httpd` if you want this specific implementation)
 		* - `-version=embedded_httpd_processes`
 			- The embedded HTTP server will use a prefork style process pool. (use instead of plain `embedded_httpd` if you want this specific implementation)
-		* - `-version=embedded_httpd_processes_accept_after_fork`
-			- It will call accept() in each child process, after forking. This is currently the only option, though I am experimenting with other ideas. You probably should NOT specify this right now.
 		* - `-version=stdio_http`
 			- The embedded HTTP server will be spoken over stdin and stdout.
 
 		* + Tweaks
 		  + (can be used together with others)
-
-		* - `-version=cgi_with_websocket`
-			- The CGI class has websocket server support. (This is on by default now.)
 
 		* - `-version=with_openssl`
 			- not currently used
@@ -481,9 +476,7 @@ void main() {
 
 	Copyright:
 
-	cgi.d copyright 2008-2023, Adam D. Ruppe. Provided under the Boost Software License.
-
-	Yes, this file is old, and yes, it is still actively maintained and used.
+	cgi.d copyright 2008-2026, Adam D. Ruppe. Provided under the Boost Software License.
 
 	History:
 		An import of `arsd.core` was added on March 21, 2023 (dub v11.0). Prior to this, the module's default configuration was completely stand-alone. You must now include the `core.d` file in your builds with `cgi.d`.
@@ -491,6 +484,16 @@ void main() {
 		This change is primarily to integrate the event loops across the library, allowing you to more easily use cgi.d along with my other libraries like simpledisplay and http2.d. Previously, you'd have to run separate helper threads. Now, they can all automatically work together.
 
 		The `struct Uri` was removed on November 2, 2025. You can find that now in [arsd.http2]. Other functions, including `rawurlencode`, `makeDataUrl`, `decodeVariablesSingle`, and `encodeVariables` were moved to [arsd.uri].
+
+		Prior to September 20, 2026, the server defaulted for forking at least once on compatible platforms. It was set to default false on that date, and support for it was removed fully on November 8, 2026.
+
+		Additionally, on September 20, 2026, all builds default to including the fiber hybrid if supported on the platform. As of November 8, 2026, the hybrid server is now integrated with [arsd.core] and its use is no longer optional.
+
+		On October 9, 2026, the default format of responses using the [DispatcherMain], etc., changed to check the Accept header and some other heuristics. It generally assumes json unless html is requested. The way to request a format changed from `format=...` to `__format=...`.
+
+		On December 3, 2026, the dispatcher will output `204 No Content` when you return `void` unless you write something else to the cgi object before returning, and OPTIONS request handling changed.
+
+		Note: I'm actually trying to phase out the different build modes by default, in favor of using command line switches and/or function calls at runtime. I'll probably never *fully* remove them, but I'm moving toward compile switches disabling runtime detection and/or setting defaults instead of actually changing the build.
 +/
 module arsd.cgi;
 
@@ -615,10 +618,6 @@ import arsd.core : makeNonBlocking;
 
 import arsd.core : encodeUriComponent, decodeUriComponent;
 
-
-// for a single thread, linear request thing, use:
-// -version=embedded_httpd_threads -version=cgi_no_threads
-
 version(Posix) {
 	version(CRuntime_Musl) {
 
@@ -630,19 +629,8 @@ version(Posix) {
 		} else version(OpenBSD) {
 			// I never implemented the fancy stuff there either
 		} else {
-			version=with_breaking_cgi_features;
-			version=with_sendfd;
 			version=with_addon_servers;
 		}
-	}
-}
-
-version(Windows) {
-	version(minimal) {
-
-	} else {
-		// not too concerned about gdc here since the mingw version is fairly new as well
-		version=with_breaking_cgi_features;
 	}
 }
 
@@ -665,33 +653,18 @@ void cloexec(Socket s) {
 version(with_addon_servers)
 	version=with_addon_servers_connections;
 
+
+version(cgi_no_fiber) {
+	static assert(0, "Support for non-fiber builds was dropped with arsd 13.0 (November 2026).");
+}
+
 version(embedded_httpd) {
-	version(OSX)
-		version = embedded_httpd_threads;
-	else
-		version=embedded_httpd_hybrid;
-	/*
-	version(with_openssl) {
-		pragma(lib, "crypto");
-		pragma(lib, "ssl");
-	}
-	*/
+	version=embedded_httpd_threads;
 }
 
 version(embedded_httpd_hybrid) {
 	version=embedded_httpd_threads;
-	version(cgi_no_fork) {} else version(Posix)
-		version=cgi_use_fork;
-	version=cgi_use_fiber;
 }
-
-version(cgi_use_fork)
-	enum cgi_use_fork_default = true;
-else
-	enum cgi_use_fork_default = false;
-
-version(embedded_httpd_processes)
-	version=embedded_httpd_processes_accept_after_fork; // I am getting much better average performance on this, so just keeping it. But the other way MIGHT help keep the variation down so i wanna keep the code to play with later
 
 version(embedded_httpd_threads) {
 	//  unless the user overrides the default..
@@ -712,8 +685,6 @@ version(scgi) {
 version(cgi_embedded_sessions) {}
 else version=cgi_session_server_process;
 
-
-version=cgi_with_websocket;
 
 enum long defaultMaxContentLength = 5_000_000;
 
@@ -877,11 +848,11 @@ static:
 class Cgi {
   public:
 	/// the methods a request can be
-	enum RequestMethod { GET, HEAD, POST, PUT, DELETE, // GET and POST are the ones that really work
-		// these are defined in the standard, but idk if they are useful for anything
+	enum RequestMethod {
+		GET, HEAD, POST, PUT, DELETE,
 		OPTIONS, TRACE, CONNECT,
-		// These seem new, I have only recently seen them
 		PATCH, MERGE,
+		QUERY, // https://www.rfc-editor.org/info/rfc10008/
 		// this is an extension for when the method is not specified and you want to assume
 		CommandLine }
 
@@ -1114,7 +1085,13 @@ class Cgi {
 				}
 			} else {
 				// it is an argument of some sort
-				if(requestMethod == Cgi.RequestMethod.POST || requestMethod == Cgi.RequestMethod.PATCH || requestMethod == Cgi.RequestMethod.PUT || requestMethod == Cgi.RequestMethod.CommandLine) {
+				if(
+					requestMethod == Cgi.RequestMethod.POST ||
+					requestMethod == Cgi.RequestMethod.PATCH ||
+					requestMethod == Cgi.RequestMethod.PUT ||
+					requestMethod == Cgi.RequestMethod.QUERY ||
+					requestMethod == Cgi.RequestMethod.CommandLine)
+				{
 					auto parts = breakUp(arg);
 					_post[parts[0]] ~= parts[1];
 					allPostNamesInOrder ~= parts[0];
@@ -1324,7 +1301,13 @@ class Cgi {
 		// FIXME: DOCUMENT_ROOT?
 
 		// FIXME: what about PUT?
-		if(requestMethod == RequestMethod.POST || requestMethod == Cgi.RequestMethod.PATCH || requestMethod == Cgi.RequestMethod.PUT || requestMethod == Cgi.RequestMethod.CommandLine) {
+		if(
+			requestMethod == RequestMethod.POST ||
+			requestMethod == Cgi.RequestMethod.PATCH ||
+			requestMethod == Cgi.RequestMethod.PUT ||
+			requestMethod == Cgi.RequestMethod.QUERY ||
+			requestMethod == Cgi.RequestMethod.CommandLine)
+		{
 			version(preserveData) // a hack to make forwarding simpler
 				immutable(ubyte)[] data;
 			size_t amountReceived = 0;
@@ -2303,6 +2286,7 @@ class Cgi {
 		}
 	}
 
+	/+
 	/// ditto
 	void requireBasicAuth(scope bool delegate(string user, string pass) checker, string message = null, string file = __FILE__, size_t line = __LINE__) {
 		// FIXME
@@ -2312,6 +2296,7 @@ class Cgi {
 		}
 		+/
 	}
+	+/
 
 
 	/// Very simple caching controls - setCache(false) means it will never be cached. Good for rapidly updated or sensitive sites.
@@ -2521,12 +2506,24 @@ class Cgi {
 	}
 	private string responseContentType = null;
 
-	/// Adds a custom header. It should be the name: value, but without any line terminator.
-	/// For example: header("X-My-Header: Some value");
-	/// Note you should use the specialized functions in this object if possible to avoid
-	/// duplicates in the output.
+	/++
+		Adds a custom header. If you call this twice with the same settings, the header will be duplicated.
+
+
+		It should be the name: value, but without any line terminator, for example: `header("X-My-Header: Some value");`, or you can pass header name and value separately, like `header("X-My-Header", "Some value");`.
+
+		Note you should use the specialized functions in this object if possible to avoid duplicates in the output.
+
+		History:
+			The overload with separate name and value arguments was added December 5, 2026.
+	+/
 	void header(string h) {
 		customHeaders ~= h;
+	}
+
+	/// ditto
+	void header(string name, string value) {
+		header(name ~ ": " ~ value);
 	}
 
 	/++
@@ -2556,6 +2553,8 @@ class Cgi {
 	}
 
 	private void prepHeaders(const(void)[] t, bool isAll, StackBuffer* buffer) {
+		bool hasContent = responseStatus != "204 No Content";
+
 		string terminator = "\n";
 		if(rawDataOutput !is null)
 			terminator = "\r\n";
@@ -2621,22 +2620,26 @@ class Cgi {
 				buffer.add("Expires: Tue, 31 Dec 2030 14:00:00 GMT", terminator); // FIXME: should not be more than one year in the future
 			}
 		}
-		if(responseContentType !is null) {
-			buffer.add("Content-Type: ", responseContentType, terminator);
-		} else
-			buffer.add("Content-Type: text/html; charset=utf-8", terminator);
 
-		if(gzipResponse && acceptsGzip && isAll) { // FIXME: isAll really shouldn't be necessary
+		if(hasContent) {
+			if(responseContentType !is null) {
+				buffer.add("Content-Type: ", responseContentType, terminator);
+			} else
+				buffer.add("Content-Type: text/html; charset=utf-8", terminator);
+		}
+
+		if(hasContent && gzipResponse && acceptsGzip && isAll) { // FIXME: isAll really shouldn't be necessary
 			buffer.add("Content-Encoding: gzip", terminator);
 		}
 
 
 		if(!isAll) {
 			if(nph && !http10) {
-				buffer.add("Transfer-Encoding: chunked", terminator);
+				if(hasContent)
+					buffer.add("Transfer-Encoding: chunked", terminator);
 				responseChunked = true;
 			}
-		} else {
+		} else if(hasContent) {
 			buffer.add("Content-Length: ");
 			buffer.add(t.length);
 			buffer.add(terminator);
@@ -2871,7 +2874,6 @@ class Cgi {
 	}
 
 	// if it is in test mode; triggers mock sessions. Used by CgiTester
-	version(with_breaking_cgi_features)
 	private CgiTester testInProcess;
 
 	/* Hooks for redirecting input and output */
@@ -2958,7 +2960,7 @@ class Cgi {
 	/** Here come the parsed request variables - the things that come close to PHP's _GET, _POST, etc. superglobals in content. */
 
 	immutable(string[string]) get; 	/// The data from your query string in the url, only showing the last string of each name. If you want to handle multiple values with the same name, use getArray. This only works right if the query string is x-www-form-urlencoded; the default you see on the web with name=value pairs separated by the & character.
-	immutable(string[string]) post; /// The data from the request's body, on POST requests. It parses application/x-www-form-urlencoded data (used by most web requests, including typical forms), and multipart/form-data requests (used by file uploads on web forms) into the same container, so you can always access them the same way. It makes no attempt to parse other content types. If you want to accept an XML Post body (for a web api perhaps), you'll need to handle the raw data yourself.
+	immutable(string[string]) post; /// The data from the request's body, on POST requests. Also PUT, QUERY, and PATCH requests. It parses application/x-www-form-urlencoded data (used by most web requests, including typical forms), and multipart/form-data requests (used by file uploads on web forms) into the same container, so you can always access them the same way. It makes no attempt to parse other content types. If you want to accept an XML Post body (for a web api perhaps), you'll need to handle the raw data yourself.
 	immutable(string[string]) cookies; /// Separates out the cookie header into individual name/value pairs (which is how you set them!)
 
 	/// added later
@@ -3014,9 +3016,11 @@ Cgi dummyCgi(Cgi.RequestMethod method = Cgi.RequestMethod.GET, string url = null
 }
 
 /++
-	A helper test class for request handler unittests.
+	A helper test class for request handler unittests. This works through cgi.d's command line ([RequestServer.trySimulatedRequest]) parser rather than through a network connection.
+
+
+	You can test your program in several layers. At the top is actually starting a server and opening it in your browser (or whatever), just like a real user would. At the bottom, you can try to unittest your individual functions. This class gives you something in the middle.
 +/
-version(with_breaking_cgi_features)
 class CgiTester {
 	private {
 		SessionObject[TypeInfo] mockSessions;
@@ -3047,10 +3051,20 @@ class CgiTester {
 	}
 
 	/++
-		Pass a reference to your request handler when creating the tester.
+		Pass a reference to your request handler when creating the tester. Optionally, pass a `corsOrigin` if you want the requests to simulate browser cross-origin request sharing.
+
+		Parameters:
+
+			requestHandler = pointer to the low-level request handler. If you are using [DispatcherMain], you can pass a pointer to the default with `&handler` so long as you are in the same module as the mixin.
+
+			corsOrigin = a simulated cors origin, in a format like `"http://localhost:3333"`. Set to `null` if you don't want to simulate CORS at all. Note you can set the string `"null"` if you want to simulate a cors request from a null origin (this is what browsers do if a data uri tries to fetch, for example).
+
+		Bugs:
+			My CORS thing might not follow the rules perfectly, I suggest you still do end-to-end testing in a real browser too, and use this just as a fail-fast test of basic functionality.
 	+/
-	this(void function(Cgi) requestHandler) {
+	this(void function(Cgi) requestHandler, string corsOrigin = null) {
 		this.requestHandler = requestHandler;
+		this.corsOrigin = corsOrigin;
 	}
 
 	/++
@@ -3077,6 +3091,30 @@ class CgiTester {
 	Response POST(string url, string[] args = null) {
 		return executeTest("POST", url, args);
 	}
+	/// ditto
+	Response OPTIONS(string url, string[] args = null) {
+		return executeTest("OPTIONS", url, args);
+	}
+	/// ditto
+	Response PUT(string url, string[] args = null) {
+		return executeTest("PUT", url, args);
+	}
+	/// ditto
+	Response PATCH(string url, string[] args = null) {
+		return executeTest("PATCH", url, args);
+	}
+	/// ditto
+	Response DELETE(string url, string[] args = null) {
+		return executeTest("DELETE", url, args);
+	}
+	/// ditto
+	Response HEAD(string url, string[] args = null) {
+		return executeTest("HEAD", url, args);
+	}
+	/// ditto
+	Response QUERY(string url, string[] args = null) {
+		return executeTest("QUERY", url, args);
+	}
 
 	/// ditto
 	Response executeTest(string method, string url, string[] args) {
@@ -3084,6 +3122,8 @@ class CgiTester {
 		void outputSink(const(ubyte)[] data) {
 			outputtedRawData ~= data;
 		}
+		if(corsOrigin)
+			args ~= ["--header", "Origin: " ~ corsOrigin];
 		auto cgi = new Cgi(["test", method, url] ~ args, &outputSink);
 		cgi.testInProcess = this;
 		scope(exit) cgi.dispose();
@@ -3132,6 +3172,7 @@ class CgiTester {
 	}
 
 	private void function(Cgi) requestHandler;
+	private string corsOrigin;
 }
 
 
@@ -3254,14 +3295,16 @@ mixin template CustomCgiDispatcherMain(CustomCgi, size_t maxContentLength, Prese
 
 		switch(cgi.pathInfo) {
 			case "/style.css":
-				cgi.setCache(true);
-				cgi.setResponseContentType("text/css");
-				cgi.write(presenter.style(), true);
+				presenter.serveStyleCss(cgi);
+			break;
+			case "/style.css.map":
+				presenter.serveStyleCssMap(cgi);
 			break;
 			case "/script.js":
-				cgi.setCache(true);
-				cgi.setResponseContentType("application/javascript");
-				cgi.write(presenter.script(), true);
+				presenter.serveScriptJs(cgi);
+			break;
+			case "/script.js.map":
+				presenter.serveScriptJsMap(cgi);
 			break;
 			default:
 				presenter.renderBasicError(cgi, 404);
@@ -3275,6 +3318,226 @@ mixin template CustomCgiDispatcherMain(CustomCgi, size_t maxContentLength, Dispa
 	class GenericPresenter : WebPresenter!GenericPresenter {}
 	mixin CustomCgiDispatcherMain!(CustomCgi, maxContentLength, GenericPresenter, DispatcherArgs);
 
+}
+
+/++
+	Do not think of URLs as strings with placeholders. Instead, remember that they were originally based on the same idea is a filesystem: a hierarchy. Just as full filenames, such as `/home/me/dir/file.txt`, have segments, separated by `/`es, that we can classify as a filename, reached through a path of directories, from a root (or drive), a url also has segments, separated by `/`es, that lead to a resource through a particular path.
+
+	cgi.d's dispatcher represents the path as [WebObject]s and the resources as a particular method on the matched object. Similar to how a filesystem can have different drive letters or mount points, the cgi.d dispatcher lets you define original path segments leading to a particular root object for that prefix.
+
+	Web resources frequently are grouped by id in a path and here, we will again represent these as a path segment passed to an object.
+
+	class ChatRoom : ApiObject {
+		this(string id) {}
+	}
+
+	dispatcher!(
+		"/room/".serveApi!ChatRoom
+	);
+
+	Given that code, `/room/:id` represents a particular instance of the `ChatRoom` class. The requested id is passed to the constructor for you to create or fetch that instance, or to throw an exception if this is impossible.
+
+	After you have an instance, the rest of the url is used to refer to a specific resource (a method) on that object instance. Therefore, `GET /room/1/details` will first construct `new ChatRoom("1")` then look for the method matching `Cgi.RequestMethod.GET` and `UrlName("details")`. If this can be found, it will call that method.
+
+	There are three general types of methods: ones that return `void`, ones that return `ApiObject` instances, and ones that return anything else.
+
+	If you return `void`, the library assumes you are taking over responsibility for handling the request and leave the rest to you. If you do nothing else, it will return HTTP `204 No Content`, but if you call `cgi.write`, `cgi.setResponseStatus`, or most other methods, it will step aside and trust you know what you're doing.
+
+	If you return some subtype of `ApiObject`, it treats your method as a subresource that continues to consume the provided url in search of the final method. Think of this as being a subdirectory in the filesystem. Your method is treated like a factory function and thus follows the same rules as object constructors - if you take a `string`, it will consume a url path segment and pass that to you as the id of the subobject. Whether you take a string or not, the next segment off the url will be tested against the object you returned.
+
+	A factory function, like an object constructor, should not do anything except create the in-memory object and possibly set response headers, and/or throw a constructor. Remember, it can be called not just on POST, but also GET, OPTIONS, etc., so it needs to be compatible with all those idempotency rules.
+
+	If you return any other type of data, the dispatcher will do its best to fill in its arguments from the query string or request body, then call your method. The data you return will be passed to the `Presenter` for presentation to the client. This typically means it will be serialized into html or json.
++/
+
+version(on_adrs_computer)
+unittest {
+	static class A : WebObject {
+		this(Cgi cgi) {
+			cgi.header("X-Object-A: constructed");
+		}
+
+		int foo() { return 0; }
+
+		// implicitly GET
+		void test() {
+
+		}
+
+		@(Cgi.RequestMethod.OPTIONS)
+		void test(Cgi cgi) {
+			cgi.header("X-Method-Called: test");
+		}
+
+		void overloaded(Cgi cgi) {
+			cgi.header("X-Method-Called: overloaded GET");
+		}
+	}
+
+	static class B : WebObject {
+		this(Cgi cgi) {
+			cgi.header("X-Object-B: constructed");
+		}
+
+		int foo() { return 1; } // the top one actually shadows this one entirely given the dispatcher definition since it is first seen, first matched
+
+		@(Cgi.RequestMethod.POST)
+		void overloaded(Cgi cgi) {
+			cgi.header("X-Method-Called: overloaded POST");
+		}
+	}
+
+	static class C : WebObject {
+		@UrlName("")
+		string getid() { return this.id; }
+
+		string id;
+		this(string id) {
+			this.id = id;
+		}
+	}
+
+	static void handler(Cgi cgi) {
+		if(!cgi.dispatcher!(
+			"/".serveApi!A,
+			"/".serveApi!B,
+			"/need_string/".serveApi!C,
+		))
+			cgi.setResponseStatus("404 Not Found");
+	}
+
+	auto tester = new CgiTester(&handler);
+
+	// first rule is to construct the first object that matches any requestMethod, but don't call the method
+	{
+		auto r = tester.OPTIONS("/foo");
+		assert(r.headers["X-Object-A"] == "constructed");
+		assert("X-Object-B" !in r.headers); // it stops on the first hit
+		assert(r.responseText.length == 0); // and it never called the method
+	}
+
+	// second rule is if there is an OPTIONS explicit method on an object, it gets called preferentially *among methods on that object*
+	// if they are on separate objects, it still just takes the first one.
+	{
+		auto r = tester.OPTIONS("/test");
+		assert(r.headers["X-Object-A"] == "constructed");
+		assert(r.headers["X-Method-Called"] == "test");
+	}
+
+	// third rule is if it is a preflight CORS request with Access-Control-Request-Method, it will only match
+	// the method from that header unless there is an OPTIONS handler, which still gets preferential treatment
+	{
+		auto r = tester.OPTIONS("/test", ["--header", "Access-Control-Request-Method: GET"]);
+		assert(r.headers["X-Object-A"] == "constructed");
+		assert(r.headers["X-Method-Called"] == "test"); // still called that explicit options method!
+	}
+	{
+		auto r = tester.POST("/overloaded");
+		assert("X-Object-A" ! in r.headers); // class A not matched for POST
+		assert(r.headers["X-Object-B"] == "constructed"); // but it did match object B
+		assert(r.headers["X-Method-Called"] == "overloaded POST"); // and it does call that method
+	}
+	{
+		auto r = tester.GET("/overloaded");
+		assert(r.headers["X-Object-A"] == "constructed"); // GET matches class A
+		assert("X-Object-B" ! in r.headers); // class B not matched for POST
+		assert(r.headers["X-Method-Called"] == "overloaded GET"); // and it does call that method
+	}
+	{
+		auto r = tester.OPTIONS("/overloaded", ["--header", "Access-Control-Request-Method: POST"]);
+		assert("X-Object-A" ! in r.headers); // it skipped class A because it only has a GET handler, and thus did not match
+		assert(r.headers["X-Object-B"] == "constructed"); // but it did match object B
+		assert("X-Method-Called" !in r.headers); // but it did NOT actually call the method, since it is still an OPTIONS request
+	}
+
+	// objects with a string param to the constructor consume a section from the url and that should be supported by all these things
+	// FIXME: what about a "remainder of path" thing???? i think that's what like handleWith or something does but i don't even recall
+	{
+		assert(tester.GET("/need_string").code == 404); // doesn't match the prefix here, but if this were a sub-object it might call a factory function with a null id
+		assert(tester.GET("/need_string/").code == 404); // this will give it a blank id then try to call the null urlname function
+		assert(tester.GET("/need_string//").code == 200); // this will give it a blank id then try to call the empty urlname function
+
+		assert(tester.GET("/need_string/foo").code == 404); // since UrlName("") was there, as opposed to UrlName(null), there needs to be a trailing slash
+
+		auto r = tester.GET("/need_string/foo/");
+		assert(r.code == 200);
+		assert(r.responseText == `"foo"`); // json encoded id from the path segment
+	}
+}
+
+version(on_adrs_computer)
+unittest {
+	// test factory functions with and without arguments for consuming things
+	// and check the trailing slash behavior
+}
+
+/++
+	This can be called from a traditional handler or an object constructor in a dispatcher object. When called there, it will automatically apply to any request method.
+
+	It should NOT be called from a method in a dispatcher object though, because the preflight OPTIONS requests will not call methods.
+
+	Parameters:
+		cgi = the Cgi object representing this http connection
+
+		isOriginAllowed = a callback function to validate a requested origin. It should return `true` if you want to allow it, `false` otherwise. Might be as simple as `(origin) => origin == "https://yourthing.com"`.
+
+		allowMethods = list of additional HTTP methods to allow. Note that GET, POST, and HEAD are always allowed by spec, regardless of what you list here. See https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Allow-Methods
+
+		allowHeaders = the list of http request headers to allow. Note that Content-Type must be listed here if you want to send anything other than normal urlencoded or formdata bodies, but is not necessary if you stick to what a standard html form can do. This is required if Access-Control-Request-Headers was present. See: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Allow-Headers
+
+		exposeHeaders = the list of additional response headers to expose to JavaScript. See https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Expose-Headers
+
+		allowCredentials = whether the browser should include cookies, client certs, basic authorization headers, etc. like it would in a standard html form submission in this request. Note if you want to include a bearer token authorization header, you do NOT need this to be true, but you DO have to set "Authorization" in `allowHeaders`. See https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Allow-Credentials
+
+	Returns:
+		true if it did anything
+
+	History:
+		Added December 4, 2026
++/
+bool applyCors(Cgi cgi, scope bool delegate(string origin) isOriginAllowed, scope string[] allowMethods = null, scope string[] allowHeaders = null, scope string[] exposeHeaders = null, bool allowCredentials = false, int maxAgeInSeconds = 5) {
+	// request should include Origin if it is CORS
+	// the request can also include `Access-Control-Request-Method` and `Access-Control-Request-Headers` in the preflight OPTIONS
+
+	// access control allow headers should be set on the main request, not just the OPTIONS
+	// including:
+
+	// Access-Control-Allow-Credentials
+	// Access-Control-Max-Age
+	// Access-Control-Allow-Headers
+	// Access-Control-Allow-Methods
+	// Access-Control-Allow-Origin
+	// Access-Control-Expose-Headers
+
+	// if you allow credentials you must not use * wildcards.
+
+	void addHeader(string name, scope string[] content) {
+		StackBuffer b;
+		b.add(name);
+		b.add(": ");
+		foreach(idx, item; content) {
+			if(idx)
+				b.add(",");
+			b.add(item);
+		}
+		cgi.header(b.get.idup);
+	}
+
+	if(isOriginAllowed(cgi.origin)) {
+		if(allowCredentials)
+			cgi.header("Access-Control-Allow-Credentials: true");
+		cgi.header("Access-Control-Max-Age: " ~ to!string(maxAgeInSeconds));
+		cgi.header("Access-Control-Allow-Origin: " ~ cgi.origin);
+		if(allowMethods.length)
+			addHeader("Access-Control-Allow-Methods", allowMethods);
+		if(allowHeaders.length)
+			addHeader("Access-Control-Allow-Headers", allowHeaders);
+		if(exposeHeaders.length)
+			addHeader("Access-Control-Expose-Headers", exposeHeaders);
+		cgi.header("Vary: Origin");
+	}
+
+	return false;
 }
 
 private string simpleHtmlEncode(string s) {
@@ -3387,6 +3650,15 @@ bool tryAddonServers(string[] args) {
 				return true;
 			case "--timed-job":
 				scheduledJobHandlers[args[2]](args[3 .. $]);
+				return true;
+			case "--d-bindings":
+				printBindings("d");
+				return true;
+			case "--ts-bindings":
+				printBindings("ts");
+				return true;
+			case "--js-bindings":
+				printBindings("js");
 				return true;
 			default:
 				// intentionally blank - do nothing and carry on to run normally
@@ -3524,8 +3796,11 @@ struct RequestServer {
 			Added August 12, 2022  (dub v10.9). Previously, this was only configurable through the `-version=cgi_no_fork`
 			argument to dmd. That version still defines the value of `cgi_use_fork_default`, used to initialize this, for
 			compatibility.
+
+			On September 20, 2026 (dub v13.0) the default has changed to always be false and in November 2026, the functionality
+			was removed.
 	+/
-	bool useFork = cgi_use_fork_default;
+	deprecated("Support for a forking hybrid server has been removed.") bool useFork;
 
 	/++
 		Determines the number of worker threads to spawn per process, for server modes that use worker threads. 0 will use a
@@ -3555,6 +3830,16 @@ struct RequestServer {
 	/// ditto
 	this(ushort defaultPort) {
 		listeningPort = defaultPort;
+	}
+
+	private void initBeforeListen() {
+		this.el = arsd.core.getThisThreadEventLoop();
+		version(Windows) {
+			if(this.iocp)
+				return;
+			this.iocp = arsd.core.getTaskRunnerIocp();
+			//arsd.core.writeln("initialized ", cast(void*) this.iocp);
+		}
 	}
 
 	/++
@@ -3649,11 +3934,20 @@ struct RequestServer {
 		privilegesDropToUid = 0;
 	}
 
+	private bool actuallyUseFiber = true;
+
+	// FIXME: # EPOLLEXCLUSIVE and cloexec everywhere in cgi. ui thread priority in arsd.core
+
+	version(Windows)
+		HANDLE hEvent;
+
 	/++
 		Serves a single HTTP request on this thread, with an embedded server, then stops. Designed for cases like embedded oauth responders
 
 		History:
-			Added Oct 10, 2020.
+			Added Oct 10, 2020. The overload with a `delegate` was added September 26, 2026. The one with an alias param is now discouraged.
+			You can migrate code from the old param to the new one in most cases by simply deleting the `!` template instantiation operator,
+			see the example.
 		Example:
 
 		---
@@ -3662,41 +3956,96 @@ struct RequestServer {
 			RequestServer server = RequestServer("127.0.0.1", 6789);
 			string oauthCode;
 			string oauthScope;
-			server.serveHttpOnce!((cgi) {
+			server.serveHttpOnce((cgi) {
 				oauthCode = cgi.request("code");
 				oauthScope = cgi.request("scope");
-				cgi.write("Thank you, please return to the application.");
+				cgi.write("Thank you, please return to the application.\n");
 			});
 			// use the code and scope given
 		}
 		---
 	+/
-	void serveHttpOnce(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMaxContentLength)() {
+	void serveHttpOnce(void delegate(Cgi cgi) handler) {
+		actuallyUseFiber = false; scope(exit) actuallyUseFiber = true;
+
+		// FIXME: do something so it works the same way on Windows too
+		if(arsd.core.inSchedulableTask) {
+			actuallyUseFiber = true;
+			version(Windows) {
+				assert(hEvent is null);
+				hEvent = CreateEvent(null, true, false, null);
+			}
+		}
+
+		version(Windows)
+		scope(exit) {
+			if(hEvent)
+				CloseHandle(hEvent);
+			hEvent = null;
+		}
+
 		import std.socket;
 
 		bool tcp;
 		void delegate() cleanup;
-		auto socket = startListening(listeningHost, listeningPort, tcp, cleanup, 1, &dropPrivileges);
-		auto connection = socket.accept();
-		doThreadHttpConnectionGuts!(CustomCgi, fun, true)(connection);
+		auto listener = startListening(null, &this, listeningHost, listeningPort, tcp, cleanup, 1);
+		if(actuallyUseFiber)
+			listener.blocking = false;
+		CgiSocket connection;
+
+		try_again:
+		try {
+			connection = listener.accept();
+			version(Windows)
+			if(auto controller = arsd.core.inSchedulableTask) {
+				controller.yieldUntilSignaled(hEvent);
+				ResetEvent(hEvent);
+			}
+		}
+		catch(SocketAcceptException sae) {
+			if(auto controller = arsd.core.inSchedulableTask) {
+				version(Posix) {
+					controller.yieldUntilReadable(listener.handle);
+					goto try_again;
+				} else {
+					throw sae;
+				}
+			} else {
+				throw sae;
+			}
+		}
+		doThreadHttpConnectionGuts!(Cgi, handler, true)(connection, &this);
 
 		if(cleanup)
 			cleanup();
 	}
 
+	/// ditto
+	deprecated("Pass your handler as a runtime delegate instead. Contact me if you need CustomCgi and maxContentLength.")
+	void serveHttpOnce(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMaxContentLength)() {
+		actuallyUseFiber = false; scope(exit) actuallyUseFiber = true;
+		import std.socket;
+
+		bool tcp;
+		void delegate() cleanup;
+		auto socket = startListening(null, &this, listeningHost, listeningPort, tcp, cleanup, 1);
+		dropPrivileges();
+		auto connection = socket.accept();
+		doThreadHttpConnectionGuts!(CustomCgi, fun, true)(connection, &this);
+
+		if(cleanup)
+			cleanup();
+	}
+
+	/+
+		FIXME: serveAsync? ListeningConnectionManager.listenAsync? serveHttpOnce async? etc
+		multiple request servers?
+	+/
+
 	/++
-		Starts serving requests according to the current configuration.
+		Starts serving requests according to the current build-time and run-time configuration.
 	+/
 	void serve(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMaxContentLength)() {
-		version(netman_httpd) {
-			// Obsolete!
-
-			import arsd.httpd;
-			// what about forwarding the other constructor args?
-			// this probably needs a whole redoing...
-			serveHttp!CustomCgi(&fun, listeningPort);//5005);
-			return;
-		} else
 		version(embedded_httpd_processes) {
 			serveEmbeddedHttpdProcesses!(fun, CustomCgi)(this);
 		} else
@@ -3716,6 +4065,7 @@ struct RequestServer {
 			handleCgiRequest!(fun, CustomCgi, maxContentLength)();
 		} else {
 			if(this.listenSpec.length) {
+				initBeforeListen();
 				// FIXME: what about heterogeneous listen specs?
 				if(this.listenSpec[0].startsWith("scgi:"))
 					serveScgi!(fun, CustomCgi, maxContentLength)();
@@ -3758,13 +4108,53 @@ struct RequestServer {
 		}
 	}
 
+	private bool stopRequested = false;
+
+	version(Windows)
+		HANDLE iocp;
+
+
+	/++
+		Set to `true` if you want the serve family of functions to return immediately when possible instead of running their own loops.
+
+		History:
+			Added November 8, 2026
+	+/
+	public bool async = false;
+
+	/++
+		Returns an array of all local addresses on which this request server is actually listening.
+
+		Since it doesn't have a local address until you start serving, you will need to set [async] to `true`, call one of the `serve*` functions, then you can immediately check this `listeningAddresses` method.
+
+		Returns: The returned type has two members, `protocol`, which tells what it is listening to, and `address` which is the Phobos class representing the local address. You can cast it to [UnixAddress], [InternetAddress], or [Internet6Address] and check methods there, or just print it and its `toString` will give something reasonably human-readable.
+
+		History:
+			Added November 26, 2026
+	+/
+	ListeningAddress[] listeningAddresses() {
+		ListeningAddress[] ret;
+		foreach(lcm; lcms)
+		foreach(listener; lcm.listeners)
+			ret ~= ListeningAddress(lcm.protocol, listener.localAddress);
+		return ret;
+	}
+
+	/// Returned from [listeningAddresses]
+	static struct ListeningAddress {
+		string protocol;
+		Address address;
+	}
+
 	/++
 		Runs the embedded HTTP thread server specifically, regardless of which build configuration you have.
 
 		If you want the forking worker process server, you do need to compile with the embedded_httpd_processes config though.
 	+/
 	void serveEmbeddedHttp(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMaxContentLength)(ThisFor!fun _this) {
-		globalStopFlag = false;
+		initBeforeListen();
+
+		stopRequested = false;
 		static if(__traits(isStaticFunction, fun))
 			alias funToUse = fun;
 		else
@@ -3774,20 +4164,29 @@ struct RequestServer {
 				else static assert(0, "Not implemented in your compiler version!");
 			}
 		auto manager = this.listenSpec is null ?
-			new ListeningConnectionManager(listeningHost, listeningPort, &doThreadHttpConnection!(CustomCgi, funToUse), null, useFork, numberOfThreads) :
-			new ListeningConnectionManager(this.listenSpec, &doThreadHttpConnection!(CustomCgi, funToUse), null, useFork, numberOfThreads);
-		manager.listen();
+			new ListeningConnectionManager(&this, listeningHost, listeningPort, &doThreadHttpConnection!(CustomCgi, funToUse)) :
+			new ListeningConnectionManager(&this, this.listenSpec, &doThreadHttpConnection!(CustomCgi, funToUse));
+		dropPrivileges();
+		manager.protocol = "http";
+		manager.startAccepting();
+		if(!async)
+			manager.runLoop();
 	}
 
 	/++
 		Runs the embedded SCGI server specifically, regardless of which build configuration you have.
 	+/
 	void serveScgi(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMaxContentLength)() {
-		globalStopFlag = false;
+		initBeforeListen();
+		stopRequested = false;
 		auto manager = this.listenSpec is null ?
-			new ListeningConnectionManager(listeningHost, listeningPort, &doThreadScgiConnection!(CustomCgi, fun, maxContentLength), null, useFork, numberOfThreads) :
-			new ListeningConnectionManager(this.listenSpec, &doThreadScgiConnection!(CustomCgi, fun, maxContentLength), null, useFork, numberOfThreads);
-		manager.listen();
+			new ListeningConnectionManager(&this, listeningHost, listeningPort, &doThreadScgiConnection!(CustomCgi, fun, maxContentLength)) :
+			new ListeningConnectionManager(&this, this.listenSpec, &doThreadScgiConnection!(CustomCgi, fun, maxContentLength));
+		dropPrivileges();
+		manager.protocol = "scgi";
+		manager.startAccepting();
+		if(!async)
+			manager.runLoop();
 	}
 
 	/++
@@ -3836,29 +4235,36 @@ struct RequestServer {
 		Stops serving after the current requests are completed.
 
 		Bugs:
-			Not implemented on version=embedded_httpd_processes, version=fastcgi on any system, or embedded_httpd on Windows (it does work on embedded_httpd_hybrid
-			on Windows however). Only partially implemented on non-Linux posix systems.
-
-			You might also try SIGINT perhaps.
+			Not implemented on version=embedded_httpd_processes or version=fastcgi.
 
 			The stopPriority is not yet fully implemented.
-	+/
-	static void stop(ForceStop stopPriority = ForceStop.afterCurrentRequestsComplete) {
-		globalStopFlag = true;
 
-		version(Posix) {
-			if(cancelfd > 0) {
-				ulong a = 1;
-				core.sys.posix.unistd.write(cancelfd, &a, a.sizeof);
-			}
-		}
-		version(Windows) {
-			if(iocp) {
-				foreach(i; 0 .. 16) // FIXME
-				PostQueuedCompletionStatus(iocp, 0, cast(ULONG_PTR) null, null);
-			}
-		}
+		History:
+			Deprecated on September 22, 2026 due to being `static`. Instead, try [implicitRequestServer].requestStop or keep your own instance and call [requestStop] on it.
+	+/
+	deprecated("Use `instance.requestStop` instead. If you didn't make your own instance, try `implicitRequestServer.requestStop()`.")
+	static void stop(ForceStop stopPriority = ForceStop.afterCurrentRequestsComplete) {
+		if(implicitRequestServer)
+			implicitRequestServer.requestStop(stopPriority);
 	}
+
+	/++
+		History:
+			Added September 22, 2026 (dub v13.0)
+	+/
+	void requestStop(ForceStop stopPriority = ForceStop.afterCurrentRequestsComplete) shared {
+		stopRequested = true;
+
+		auto us = cast(RequestServer*) &this; // just casting away shared though tbh this is improper and it should be protected by a mutex...
+		if(us.el)
+		foreach(lcm; us.lcms)
+			us.el.removeAnchor(lcm);
+
+		us.lcms = null;
+	}
+
+	ListeningConnectionManager[] lcms;
+	arsd.core.ICoreEventLoop el;
 }
 
 class AuthorizationRequiredException : Exception {
@@ -3874,23 +4280,16 @@ class AuthorizationRequiredException : Exception {
 
 private alias AliasSeq(T...) = T;
 
-version(with_breaking_cgi_features)
-mixin(q{
-	template ThisFor(alias t) {
-		static if(__traits(isStaticFunction, t)) {
-			alias ThisFor = AliasSeq!();
-		} else {
-			alias ThisFor = __traits(parent, t);
-		}
+template ThisFor(alias t) {
+	static if(__traits(isStaticFunction, t)) {
+		alias ThisFor = AliasSeq!();
+	} else {
+		alias ThisFor = __traits(parent, t);
 	}
-});
-else
-	alias ThisFor(alias t) = AliasSeq!();
-
-private __gshared bool globalStopFlag = false;
+}
 
 version(embedded_httpd_processes)
-void serveEmbeddedHttpdProcesses(alias fun, CustomCgi = Cgi)(RequestServer params) {
+void serveEmbeddedHttpdProcesses(alias fun, CustomCgi = Cgi)(RequestServer* params) {
 	import core.sys.posix.unistd;
 	import core.sys.posix.sys.socket;
 	import core.sys.posix.netinet.in_;
@@ -3935,23 +4334,6 @@ void serveEmbeddedHttpdProcesses(alias fun, CustomCgi = Cgi)(RequestServer param
 		params.dropPrivileges();
 	}
 
-	version(embedded_httpd_processes_accept_after_fork) {} else {
-		int pipeReadFd;
-		int pipeWriteFd;
-
-		{
-			int[2] pipeFd;
-			if(socketpair(AF_UNIX, SOCK_DGRAM, 0, pipeFd)) {
-				import core.stdc.errno;
-				throw new Exception("pipe failed " ~ to!string(errno));
-			}
-
-			pipeReadFd = pipeFd[0];
-			pipeWriteFd = pipeFd[1];
-		}
-	}
-
-
 	int processCount;
 	pid_t newPid;
 	reopen:
@@ -3965,24 +4347,14 @@ void serveEmbeddedHttpdProcesses(alias fun, CustomCgi = Cgi)(RequestServer param
 				uint i;
 				sockaddr addr;
 				i = addr.sizeof;
-				version(embedded_httpd_processes_accept_after_fork) {
-					int s = accept(sock, &addr, &i);
-					int opt = 1;
-					import core.sys.posix.netinet.tcp;
-					// the Cgi class does internal buffering, so disabling this
-					// helps with latency in many cases...
-					setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &opt, opt.sizeof);
-					cloexec(s);
-				} else {
-					int s;
-					auto readret = read_fd(pipeReadFd, &s, s.sizeof, &s);
-					if(readret != s.sizeof) {
-						import core.stdc.errno;
-						throw new Exception("pipe read failed " ~ to!string(errno));
-					}
 
-					//writeln("process ", getpid(), " got socket ", s);
-				}
+				int s = accept(sock, &addr, &i);
+				int opt = 1;
+				import core.sys.posix.netinet.tcp;
+				// the Cgi class does internal buffering, so disabling this
+				// helps with latency in many cases...
+				setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &opt, opt.sizeof);
+				cloexec(s);
 
 				try {
 
@@ -3991,7 +4363,7 @@ void serveEmbeddedHttpdProcesses(alias fun, CustomCgi = Cgi)(RequestServer param
 
 					scope(failure) close(s);
 					//ubyte[__traits(classInstanceSize, BufferedInputRange)] bufferedRangeContainer;
-					auto ir = new BufferedInputRange(s);
+					auto ir = new BufferedInputRange(params, s);
 					//auto ir = emplace!BufferedInputRange(bufferedRangeContainer, s, backingBuffer);
 
 					while(!ir.empty) {
@@ -4005,6 +4377,8 @@ void serveEmbeddedHttpdProcesses(alias fun, CustomCgi = Cgi)(RequestServer param
 							if(processPoolSize <= 1)
 								closeConnection = true;
 							//cgi = emplace!CustomCgi(cgiContainer, ir, &closeConnection);
+						} catch(ConnectionException ce) {
+							closeConnection = true;
 						} catch(HttpVersionNotSupportedException he) {
 							sendAll(ir.source, plainHttpError(false, "505 HTTP Version Not Supported", he));
 							closeConnection = true;
@@ -4083,55 +4457,6 @@ void serveEmbeddedHttpdProcesses(alias fun, CustomCgi = Cgi)(RequestServer param
 	// the parent should wait for its children...
 	if(newPid) {
 		import core.sys.posix.sys.wait;
-
-		version(embedded_httpd_processes_accept_after_fork) {} else {
-			import core.sys.posix.sys.select;
-			int[] fdQueue;
-			while(true) {
-				// writeln("select call");
-				int nfds = pipeWriteFd;
-				if(sock > pipeWriteFd)
-					nfds = sock;
-				nfds += 1;
-				fd_set read_fds;
-				fd_set write_fds;
-				FD_ZERO(&read_fds);
-				FD_ZERO(&write_fds);
-				FD_SET(sock, &read_fds);
-				if(fdQueue.length)
-					FD_SET(pipeWriteFd, &write_fds);
-				auto ret = select(nfds, &read_fds, &write_fds, null, null);
-				if(ret == -1) {
-					import core.stdc.errno;
-					if(errno == EINTR)
-						goto try_wait;
-					else
-						throw new Exception("wtf select");
-				}
-
-				int s = -1;
-				if(FD_ISSET(sock, &read_fds)) {
-					uint i;
-					sockaddr addr;
-					i = addr.sizeof;
-					s = accept(sock, &addr, &i);
-					cloexec(s);
-					import core.sys.posix.netinet.tcp;
-					int opt = 1;
-					setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &opt, opt.sizeof);
-				}
-
-				if(FD_ISSET(pipeWriteFd, &write_fds)) {
-					if(s == -1 && fdQueue.length) {
-						s = fdQueue[0];
-						fdQueue = fdQueue[1 .. $]; // FIXME reuse buffer
-					}
-					write_fd(pipeWriteFd, &s, s.sizeof, s);
-					close(s); // we are done with it, let the other process take ownership
-				} else
-					fdQueue ~= s;
-			}
-		}
 
 		try_wait:
 
@@ -4264,9 +4589,7 @@ void serveFastCgi(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMax
 
 /// Returns the default listening port for the current cgi configuration. 8085 for embedded httpd, 4000 for scgi, irrelevant for others.
 ushort defaultListeningPort() @safe {
-	version(netman_httpd)
-		return 8080;
-	else version(embedded_httpd_processes)
+	version(embedded_httpd_processes)
 		return 8085;
 	else version(embedded_httpd_threads)
 		return 8085;
@@ -4278,9 +4601,7 @@ ushort defaultListeningPort() @safe {
 
 /// Default host for listening. 127.0.0.1 for scgi, null (aka all interfaces) for all others. If you want the server directly accessible from other computers on the network, normally use null. If not, 127.0.0.1 is a bit better. Settable with default handlers with --listening-host command line argument.
 string defaultListeningHost() @safe {
-	version(netman_httpd)
-		return null;
-	else version(embedded_httpd_processes)
+	version(embedded_httpd_processes)
 		return null;
 	else version(embedded_httpd_threads)
 		return null;
@@ -4313,6 +4634,9 @@ void cgiMainImpl(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMaxC
 		return;
 
 	RequestServer server;
+	implicitRequestServer = cast(shared(RequestServer*)) &server;
+	scope(exit)
+		implicitRequestServer = null;
 	// you can change the port here if you like
 	// server.listeningPort = 9000;
 
@@ -4322,6 +4646,14 @@ void cgiMainImpl(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMaxC
 	// and serve the request(s).
 	server.serve!(fun, CustomCgi, maxContentLength)();
 }
+
+/++
+	When using [cgiMainImpl] (and helpers that use it, such as [GenericMain] and [DispatcherMain]), this shared pointer is set to the implicitly-created [RequestServer] object while `cgiMainImpl` is running.
+
+	History:
+		Added September 22, 2026
++/
+shared(RequestServer*) implicitRequestServer;
 
 //version(plain_cgi)
 void handleCgiRequest(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMaxContentLength)() {
@@ -4385,8 +4717,6 @@ void handleCgiRequest(alias fun, CustomCgi = Cgi, long maxContentLength = defaul
 	}
 }
 
-private __gshared int cancelfd = -1;
-
 /+
 	The event loop for embedded_httpd_threads will prolly fiber dispatch
 	cgi constructors too, so slow posts will not monopolize a worker thread.
@@ -4436,60 +4766,400 @@ private __gshared int cancelfd = -1;
 	History:
 		Added July 10, 2021. Previously, it used the druntime default of 16 KB.
 +/
-version(cgi_use_fiber)
 __gshared size_t fiberStackSize = 4096 * 100;
 
-version(cgi_use_fiber)
-class CgiFiber : Fiber {
-	private void function(Socket) f_handler;
-	private void f_handler_dg(Socket s) { // to avoid extra allocation w/ function
-		f_handler(s);
-	}
-	this(void function(Socket) handler) {
-		this.f_handler = handler;
-		this(&f_handler_dg);
+
+class FiberCapableCgiSocket : Socket {
+	version(Windows) {
+		SOCKET handle;
+
+		DWORD lastAnswer;
+		ubyte[1024] scratchBuffer;
+		static assert(scratchBuffer.length > sockaddr_in.sizeof * 2 + 32);
+
+		WSABUF[1] buffer;
+		OVERLAPPED overlapped;
+
+		override void blocking(bool) {} // meaningless to us, just ignore it.
+
+		void associateIocp(arsd.core.CallbackHelper cb) {
+			if(requestServer.iocp)
+				arsd.core.Win32Enforce!CreateIoCompletionPort(cast(HANDLE) handle, requestServer.iocp, cast(ULONG_PTR) cast(void*) cb, 0);
+		}
+
+		__gshared static typeof(&GetAcceptExSockaddrs) lpfnGetAcceptExSockaddrs;
+
+		bool addressesParsed;
+		Address la;
+		Address ra;
+
+		private void populateAddresses() {
+			if(addressesParsed)
+				return;
+			addressesParsed = true;
+
+			int lalen, ralen;
+
+			sockaddr_in* la;
+			sockaddr_in* ra;
+
+			lpfnGetAcceptExSockaddrs(
+				scratchBuffer.ptr,
+				0, // same as in the AcceptEx call!
+				sockaddr_in.sizeof + 16,
+				sockaddr_in.sizeof + 16,
+				cast(sockaddr**) &la,
+				&lalen,
+				cast(sockaddr**) &ra,
+				&ralen
+			);
+
+			if(la)
+				this.la = new InternetAddress(*la);
+			if(ra)
+				this.ra = new InternetAddress(*ra);
+
+		}
+
+		override @property @trusted Address localAddress() {
+			populateAddresses();
+			return la;
+		}
+		override @property @trusted Address remoteAddress() {
+			populateAddresses();
+			return ra;
+		}
 	}
 
-	this(void delegate(Socket) handler) {
+	CgiFiber fiber_;
+	CgiFiber fiber() { return fiber_; }
+	void fiber(CgiFiber f) {
+		fiber_ = f;
+		version(Windows) {
+			associateIocp(f.callbackHelper);
+		}
+
+	}
+	RequestServer* requestServer;
+
+	this(RequestServer* requestServer, AddressFamily af, SocketType socketType) {
+		assert(requestServer !is null);
+		this.requestServer = requestServer;
+
+		version(Windows) {
+			if(requestServer.actuallyUseFiber) {
+				auto handle = WSASocketW(af, socketType, 0, null, 0, 1 /*WSA_FLAG_OVERLAPPED*/);
+				if(!handle)
+					throw new Exception("WSASocketW");
+				this.handle = handle;
+
+				super(cast(socket_t) handle, af);
+			} else {
+				super(af, socketType);
+			}
+		} else {
+			super(af, socketType);
+		}
+	}
+
+	version(Windows)
+	this(SOCKET handle, AddressFamily af) {
+		super(cast(socket_t) handle, af);
+	}
+
+	this() pure @safe nothrow {}
+
+	// cgi.d only receives connections, it never makes them, so this is ok
+	override void connect(Address to) { assert(0); }
+
+	// I might go back and implement these for udp things.
+	override ptrdiff_t receiveFrom(scope void[] buf, SocketFlags flags, ref Address from) @trusted {
+		assert(0);
+	}
+	override ptrdiff_t receiveFrom(scope void[] buf, SocketFlags flags) @trusted {
+		assert(0);
+	}
+	override ptrdiff_t sendTo(scope const(void)[] buf, SocketFlags flags, Address to) @trusted {
+		assert(0);
+	}
+	override ptrdiff_t sendTo(scope const(void)[] buf, SocketFlags flags) @trusted {
+		assert(0);
+	}
+
+}
+
+class ListeningSocket : FiberCapableCgiSocket {
+	bool actuallyUseFiber;
+	arsd.core.CallbackHelper callbackHelper;
+	ListeningConnectionManager lcm;
+	AddressFamily af;
+	SocketType socketType;
+
+	this(ListeningConnectionManager lcm, RequestServer* requestServer, AddressFamily af, SocketType type) {
+		this.af = af;
+		this.socketType = type;
+		this.lcm = lcm;
+		if(requestServer && requestServer.actuallyUseFiber) {
+			actuallyUseFiber = true;
+
+		}
+		super(requestServer, af, type);
+		version(Windows) {
+			this.callbackHelper = new arsd.core.CallbackHelper(&acceptComplete);
+			associateIocp(this.callbackHelper);
+		}
+	}
+
+	version(Windows)
+	void acceptComplete() {
+		// we have a new connection, issue the first receive on it and issue the next accept
+		assert(lcm);
+
+		auto sn = this.accepted;
+
+		this.accept(); // kick off another get
+
+		cloexec(sn);
+		if(lcm.tcp) {
+			// disable Nagle's algorithm to avoid a 40ms delay when we send/recv
+			// on the socket because we do some buffering internally. I think this helps,
+			// certainly does for small requests, and I think it does for larger ones too
+			sn.setOption(SocketOptionLevel.TCP, SocketOption.TCP_NODELAY, 1);
+
+			sn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"seconds"(10));
+		}
+
+		lcm.handler(sn, requestServer);
+	}
+
+	override CgiSocket accept() @trusted {
+		version(Windows)
+		if(actuallyUseFiber) {
+			__gshared static LPFN_ACCEPTEX lpfnAcceptEx;
+
+			synchronized(typeid(this))
+			if(lpfnAcceptEx is null) {
+				DWORD dwBytes;
+				GUID GuidAcceptEx = WSAID_ACCEPTEX;
+
+				auto iResult = WSAIoctl(handle, 0xc8000006 /*SIO_GET_EXTENSION_FUNCTION_POINTER*/,
+						&GuidAcceptEx, GuidAcceptEx.sizeof,
+						&lpfnAcceptEx, lpfnAcceptEx.sizeof,
+						&dwBytes, null, null);
+
+				GuidAcceptEx = WSAID_GETACCEPTEXSOCKADDRS;
+				iResult = WSAIoctl(handle, 0xc8000006 /*SIO_GET_EXTENSION_FUNCTION_POINTER*/,
+						&GuidAcceptEx, GuidAcceptEx.sizeof,
+						&lpfnGetAcceptExSockaddrs, lpfnGetAcceptExSockaddrs.sizeof,
+						&dwBytes, null, null);
+
+			}
+
+			auto nh = WSASocketW(af, socketType, 0, null, 0, 1 /*WSA_FLAG_OVERLAPPED*/);
+			auto pfa = new CgiSocket(nh, this.addressFamily);
+			pfa.handle = nh;
+			pfa.requestServer = requestServer;
+			accepted = pfa;
+
+			SOCKET pendingForAccept = pfa.handle;
+			DWORD ignored;
+
+			overlapped.hEvent = requestServer.hEvent;
+
+			auto ret = lpfnAcceptEx(
+				handle,
+				pendingForAccept,
+				// buffer to receive up front
+				pfa.scratchBuffer.ptr,
+				0,
+				// size of local and remote addresses. normally + 16.
+				sockaddr_in.sizeof + 16,
+				sockaddr_in.sizeof + 16,
+				&ignored, // bytes would be given through the iocp instead but im not even requesting the thing
+				&overlapped
+			);
+			if(!ret) {
+				auto error = GetLastError();
+				if(error != 997)
+					throw new arsd.core.WindowsApiException("AcceptEx", error);
+			}
+
+			return pfa;
+		}
+
+		auto cgis = cast(CgiSocket) super.accept();
+		cgis.register();
+		return cgis;
+	}
+
+	protected override Socket accepting() {
+		return new CgiSocket();
+	}
+
+	version(Windows) {
+		CgiSocket accepted;
+	}
+}
+
+class CgiSocket : FiberCapableCgiSocket {
+	this() pure @safe nothrow {}
+
+	version(Windows)
+	this(SOCKET handle, AddressFamily af) {
+		super(handle, af);
+	}
+
+	arsd.core.ICoreEventLoop.UnregisterToken token;
+
+	void register() {
+		version(Posix)
+		token = arsd.core.getThisThreadEventLoop().registerFd(this.handle);
+	}
+
+	void yieldUntilReadable() {
+		version(Posix)
+		if(auto controller = arsd.core.inSchedulableTask)
+			controller.yieldWithUserDefinedWakeup((task) {
+				token.subscribeToEvents(true, false, false, task.callbackHelper);
+			});
+	}
+
+	void yieldUntilWritable() {
+		version(Posix)
+		if(auto controller = arsd.core.inSchedulableTask)
+			controller.yieldWithUserDefinedWakeup((task) {
+				token.subscribeToEvents(false, true, false, task.callbackHelper);
+			});
+	}
+
+	override void close() scope nothrow @nogc @trusted {
+		(cast(void delegate() @nogc nothrow scope @trusted) &closeLol)();
+	}
+
+	void closeLol() {
+		version(Posix)
+		if(token) {
+			token.unregister();
+			token = typeof(token).init;
+		}
+		super.close();
+	}
+
+	protected override Socket accepting() pure nothrow {
+		assert(0);
+	}
+
+	version(Windows) {
+		override ptrdiff_t send(scope const(void)[] buf, SocketFlags flags) @trusted {
+			overlapped = overlapped.init;
+			overlapped.hEvent = requestServer.hEvent;
+			buffer[0].len = cast(DWORD) buf.length;
+			buffer[0].buf = cast(ubyte*) buf.ptr;
+
+			void startOperation(arsd.core.SchedulableTask ignored) {
+				if(SOCKET_ERROR == WSASend(handle, buffer.ptr, cast(DWORD) buffer.length, null, 0 /* flags */, &overlapped, null)) {
+					auto error = GetLastError();
+					if(error != 997 && error != 0) {
+						throw new arsd.core.WindowsApiException("WSASend", error);
+					}
+				}
+			}
+
+			if(auto controller = arsd.core.inSchedulableTask) {
+				if(overlapped.hEvent) {
+					startOperation(null);
+					controller.yieldUntilSignaled(overlapped.hEvent);
+					ResetEvent(overlapped.hEvent);
+					GetOverlappedResult(cast(void*) handle, &overlapped, &lastAnswer, false);
+				} else {
+					// using iocp
+					controller.yieldWithUserDefinedWakeup(&startOperation);
+					lastAnswer = cast(DWORD) overlapped.hEvent; // set there by arsd.core in a filthy hack
+				}
+			} else assert(0);
+
+			return lastAnswer;
+		}
+		override ptrdiff_t receive(scope void[] buf, SocketFlags flags) @trusted {
+			overlapped = overlapped.init;
+			buffer[0].len = cast(DWORD) buf.length;
+			buffer[0].buf = cast(ubyte*) buf.ptr;
+			overlapped.hEvent = requestServer.hEvent;
+
+			DWORD flags2 = 0;
+
+			void startOperation(arsd.core.SchedulableTask ignored) {
+				if(SOCKET_ERROR == WSARecv(handle, buffer.ptr, cast(DWORD) buffer.length, null, &flags2 /* flags */, &overlapped, null)) {
+					auto error = GetLastError();
+					if(error != 997 && error != 0) {
+						throw new arsd.core.WindowsApiException("WSARecv", error);
+					}
+				}
+			}
+
+			if(auto controller = arsd.core.inSchedulableTask) {
+				if(overlapped.hEvent) {
+					startOperation(null);
+					controller.yieldUntilSignaled(overlapped.hEvent);
+					ResetEvent(overlapped.hEvent);
+					GetOverlappedResult(cast(void*) handle, &overlapped, &lastAnswer, false);
+				} else {
+					// using iocp
+					controller.yieldWithUserDefinedWakeup(&startOperation);
+					lastAnswer = cast(DWORD) overlapped.hEvent; // put there by arsd.core in a filthy hack
+				}
+			} else assert(0);
+
+			return lastAnswer;
+		}
+
+		// lol overload sets
+		alias send = typeof(super).send;
+		alias receive = typeof(super).receive;
+		alias sendTo = typeof(super).sendTo;
+		alias receiveFrom = typeof(super).receiveFrom;
+	}
+}
+
+class CgiFiber : arsd.core.SchedulableTask {
+	private RequestServer* rs;
+	private void function(CgiSocket, RequestServer*) f_handler;
+
+	CgiSocket connection;
+	void delegate(CgiSocket, RequestServer*) handler;
+
+	private void f_handler_dg(CgiSocket s, RequestServer* rs) { // to avoid extra allocation w/ function
+		f_handler(s, rs);
+	}
+	this(RequestServer* rs, void function(CgiSocket, RequestServer*) handler) {
+		this.f_handler = handler;
+		this(rs, &f_handler_dg);
+	}
+
+	this(RequestServer* rs, void delegate(CgiSocket, RequestServer*) handler) {
+		this.rs = rs;
 		this.handler = handler;
 		super(&run, fiberStackSize);
 	}
 
-	Socket connection;
-	void delegate(Socket) handler;
-
 	void run() {
-		handler(connection);
-	}
-
-	void delegate() postYield;
-
-	private void setPostYield(scope void delegate() py) @nogc {
-		postYield = cast(void delegate()) py;
-	}
-
-	void proceed() {
+		import arsd.core;
 		try {
-			call();
-			auto py = postYield;
-			postYield = null;
-			if(py !is null)
-				py();
-		} catch(Exception e) {
-			if(connection)
-				connection.close();
-			goto terminate;
+			handler(connection, rs);
+		} catch(Throwable t) {
+			logSwallowedException(t);
+			if(connection) {
+				try
+					connection.close();
+				catch(Throwable t2) {
+					logSwallowedException(t2);
+				}
+			}
 		}
-
-		if(state == State.TERM) {
-			terminate:
-			import core.memory;
-			GC.removeRoot(cast(void*) this);
-		}
+		// let it terminate
 	}
 }
 
-version(cgi_use_fiber)
 version(Windows) {
 
 extern(Windows) private {
@@ -4538,202 +5208,19 @@ extern(Windows) private {
 	enum WSAID_GETACCEPTEXSOCKADDRS = GUID(0xb5367df2,0xcbac,0x11cf,[0x95,0xca,0x00,0x80,0x5f,0x48,0xa1,0x92]);
 }
 
-private class PseudoblockingOverlappedSocket : Socket {
-	SOCKET handle;
-
-	CgiFiber fiber;
-
-	this(AddressFamily af, SocketType st) {
-		auto handle = WSASocketW(af, st, 0, null, 0, 1 /*WSA_FLAG_OVERLAPPED*/);
-		if(!handle)
-			throw new Exception("WSASocketW");
-		this.handle = handle;
-
-		iocp = CreateIoCompletionPort(cast(HANDLE) handle, iocp, cast(ULONG_PTR) cast(void*) this, 0);
-
-		if(iocp is null) {
-			writeln(GetLastError());
-			throw new Exception("CreateIoCompletionPort");
-		}
-
-		super(cast(socket_t) handle, af);
-	}
-	this() pure nothrow @trusted { assert(0); }
-
-	override void blocking(bool) {} // meaningless to us, just ignore it.
-
-	protected override Socket accepting() pure nothrow {
-		assert(0);
-	}
-
-	bool addressesParsed;
-	Address la;
-	Address ra;
-
-	private void populateAddresses() {
-		if(addressesParsed)
-			return;
-		addressesParsed = true;
-
-		int lalen, ralen;
-
-		sockaddr_in* la;
-		sockaddr_in* ra;
-
-		lpfnGetAcceptExSockaddrs(
-			scratchBuffer.ptr,
-			0, // same as in the AcceptEx call!
-			sockaddr_in.sizeof + 16,
-			sockaddr_in.sizeof + 16,
-			cast(sockaddr**) &la,
-			&lalen,
-			cast(sockaddr**) &ra,
-			&ralen
-		);
-
-		if(la)
-			this.la = new InternetAddress(*la);
-		if(ra)
-			this.ra = new InternetAddress(*ra);
-
-	}
-
-	override @property @trusted Address localAddress() {
-		populateAddresses();
-		return la;
-	}
-	override @property @trusted Address remoteAddress() {
-		populateAddresses();
-		return ra;
-	}
-
-	PseudoblockingOverlappedSocket accepted;
-
-	__gshared static LPFN_ACCEPTEX lpfnAcceptEx;
-	__gshared static typeof(&GetAcceptExSockaddrs) lpfnGetAcceptExSockaddrs;
-
-	override Socket accept() @trusted {
-		__gshared static LPFN_ACCEPTEX lpfnAcceptEx;
-
-		if(lpfnAcceptEx is null) {
-			DWORD dwBytes;
-			GUID GuidAcceptEx = WSAID_ACCEPTEX;
-
-			auto iResult = WSAIoctl(handle, 0xc8000006 /*SIO_GET_EXTENSION_FUNCTION_POINTER*/,
-					&GuidAcceptEx, GuidAcceptEx.sizeof,
-					&lpfnAcceptEx, lpfnAcceptEx.sizeof,
-					&dwBytes, null, null);
-
-			GuidAcceptEx = WSAID_GETACCEPTEXSOCKADDRS;
-			iResult = WSAIoctl(handle, 0xc8000006 /*SIO_GET_EXTENSION_FUNCTION_POINTER*/,
-					&GuidAcceptEx, GuidAcceptEx.sizeof,
-					&lpfnGetAcceptExSockaddrs, lpfnGetAcceptExSockaddrs.sizeof,
-					&dwBytes, null, null);
-
-		}
-
-		auto pfa = new PseudoblockingOverlappedSocket(AddressFamily.INET, SocketType.STREAM);
-		accepted = pfa;
-
-		SOCKET pendingForAccept = pfa.handle;
-		DWORD ignored;
-
-		auto ret = lpfnAcceptEx(handle,
-			pendingForAccept,
-			// buffer to receive up front
-			pfa.scratchBuffer.ptr,
-			0,
-			// size of local and remote addresses. normally + 16.
-			sockaddr_in.sizeof + 16,
-			sockaddr_in.sizeof + 16,
-			&ignored, // bytes would be given through the iocp instead but im not even requesting the thing
-			&overlapped
-		);
-
-		return pfa;
-	}
-
-	override void connect(Address to) { assert(0); }
-
-	DWORD lastAnswer;
-	ubyte[1024] scratchBuffer;
-	static assert(scratchBuffer.length > sockaddr_in.sizeof * 2 + 32);
-
-	WSABUF[1] buffer;
-	OVERLAPPED overlapped;
-	override ptrdiff_t send(scope const(void)[] buf, SocketFlags flags) @trusted {
-		overlapped = overlapped.init;
-		buffer[0].len = cast(DWORD) buf.length;
-		buffer[0].buf = cast(ubyte*) buf.ptr;
-		fiber.setPostYield( () {
-			if(!WSASend(handle, buffer.ptr, cast(DWORD) buffer.length, null, 0, &overlapped, null)) {
-				if(GetLastError() != 997) {
-					//throw new Exception("WSASend fail");
-				}
-			}
-		});
-
-		Fiber.yield();
-		return lastAnswer;
-	}
-	override ptrdiff_t receive(scope void[] buf, SocketFlags flags) @trusted {
-		overlapped = overlapped.init;
-		buffer[0].len = cast(DWORD) buf.length;
-		buffer[0].buf = cast(ubyte*) buf.ptr;
-
-		DWORD flags2 = 0;
-
-		fiber.setPostYield(() {
-			if(!WSARecv(handle, buffer.ptr, cast(DWORD) buffer.length, null, &flags2 /* flags */, &overlapped, null)) {
-				if(GetLastError() != 997) {
-					//writeln("WSARecv ", WSAGetLastError());
-					//throw new Exception("WSARecv fail");
-				}
-			}
-		});
-
-		Fiber.yield();
-		return lastAnswer;
-	}
-
-	// I might go back and implement these for udp things.
-	override ptrdiff_t receiveFrom(scope void[] buf, SocketFlags flags, ref Address from) @trusted {
-		assert(0);
-	}
-	override ptrdiff_t receiveFrom(scope void[] buf, SocketFlags flags) @trusted {
-		assert(0);
-	}
-	override ptrdiff_t sendTo(scope const(void)[] buf, SocketFlags flags, Address to) @trusted {
-		assert(0);
-	}
-	override ptrdiff_t sendTo(scope const(void)[] buf, SocketFlags flags) @trusted {
-		assert(0);
-	}
-
-	// lol overload sets
-	alias send = typeof(super).send;
-	alias receive = typeof(super).receive;
-	alias sendTo = typeof(super).sendTo;
-	alias receiveFrom = typeof(super).receiveFrom;
-
-}
 }
 
-void doThreadHttpConnection(CustomCgi, alias fun)(Socket connection) {
+void doThreadHttpConnection(CustomCgi, alias fun)(CgiSocket connection, RequestServer* rs) {
 	assert(connection !is null);
-	version(cgi_use_fiber) {
-		auto fiber = new CgiFiber(&doThreadHttpConnectionGuts!(CustomCgi, fun));
+	if(rs.actuallyUseFiber) {
+		auto fiber = new CgiFiber(rs, &doThreadHttpConnectionGuts!(CustomCgi, fun));
 
-		version(Windows) {
-			(cast(PseudoblockingOverlappedSocket) connection).fiber = fiber;
-		}
+		connection.fiber = fiber;
 
-		import core.memory;
-		GC.addRoot(cast(void*) fiber);
 		fiber.connection = connection;
-		fiber.proceed();
+		fiber.runOnThisThread();
 	} else {
-		doThreadHttpConnectionGuts!(CustomCgi, fun)(connection);
+		doThreadHttpConnectionGuts!(CustomCgi, fun)(connection, rs);
 	}
 }
 
@@ -4855,7 +5342,7 @@ struct HeaderCollection {
 }
 +/
 
-void doThreadHttpConnectionGuts(CustomCgi, alias fun, bool alwaysCloseConnection = false)(Socket connection) {
+void doThreadHttpConnectionGuts(CustomCgi, alias fun, bool alwaysCloseConnection = false)(CgiSocket connection, RequestServer* requestServer) {
 	scope(failure) {
 		// catch all for other errors
 		try {
@@ -4876,10 +5363,9 @@ void doThreadHttpConnectionGuts(CustomCgi, alias fun, bool alwaysCloseConnection
 	ir.__ctor(connection, inputBuffer[], true);
 	+/
 
-	auto ir = new BufferedInputRange(connection);
+	auto ir = new BufferedInputRange(requestServer, connection);
 
 	while(!ir.empty) {
-
 		if(ir.view.length == 0) {
 			ir.popFront();
 			if(ir.sourceClosed) {
@@ -4948,7 +5434,7 @@ void doThreadHttpConnectionGuts(CustomCgi, alias fun, bool alwaysCloseConnection
 				closeConnection = true;
 		}
 
-		if(globalStopFlag)
+		if(requestServer && requestServer.stopRequested)
 			closeConnection = true;
 
 		if(closeConnection || alwaysCloseConnection) {
@@ -4981,7 +5467,7 @@ void doThreadHttpConnectionGuts(CustomCgi, alias fun, bool alwaysCloseConnection
 	// I am otherwise NOT closing it here because the parent thread might still be able to make use of the keep-alive connection!
 }
 
-void doThreadScgiConnection(CustomCgi, alias fun, long maxContentLength)(Socket connection) {
+void doThreadScgiConnection(CustomCgi, alias fun, long maxContentLength)(CgiSocket connection, RequestServer* requestServer) {
 	// and now we can buffer
 	scope(failure)
 		connection.close();
@@ -4992,7 +5478,7 @@ void doThreadScgiConnection(CustomCgi, alias fun, long maxContentLength)(Socket 
 
 	string[string] headers;
 
-	auto range = new BufferedInputRange(connection);
+	auto range = new BufferedInputRange(requestServer, connection);
 	more_data:
 	auto chunk = range.front();
 	// waiting for colon for header length
@@ -5257,97 +5743,17 @@ version(all /* fastcgi */) {
 
 import std.socket;
 
-version(cgi_use_fiber) {
-	import core.thread;
-
-	version(linux) {
-		import core.sys.linux.epoll;
-
-		int epfd = -1; // thread local because EPOLLEXCLUSIVE works much better this way... weirdly.
-	} else version(Windows) {
-		// declaring the iocp thing below...
-	} else static assert(0, "The hybrid fiber server is not implemented on your OS.");
-}
-
-version(Windows)
-	__gshared HANDLE iocp;
-
-version(cgi_use_fiber) {
-	version(linux)
-	private enum WakeupEvent {
-		Read = EPOLLIN,
-		Write = EPOLLOUT
-	}
-	else version(Windows)
-	private enum WakeupEvent {
-		Read, Write
-	}
-	else static assert(0);
-}
-
-version(cgi_use_fiber)
-private void registerEventWakeup(bool* registered, Socket source, WakeupEvent e) @nogc {
-
-	// static cast since I know what i have in here and don't want to pay for dynamic cast
-	auto f = cast(CgiFiber) cast(void*) Fiber.getThis();
-
-	version(linux) {
-		f.setPostYield = () {
-			if(*registered) {
-				// rearm
-				epoll_event evt;
-				evt.events = e | EPOLLONESHOT;
-				evt.data.ptr = cast(void*) f;
-				if(epoll_ctl(epfd, EPOLL_CTL_MOD, source.handle, &evt) == -1)
-					throw new Exception("epoll_ctl");
-			} else {
-				// initial registration
-				*registered = true ;
-				int fd = source.handle;
-				epoll_event evt;
-				evt.events = e | EPOLLONESHOT;
-				evt.data.ptr = cast(void*) f;
-				if(epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &evt) == -1)
-					throw new Exception("epoll_ctl");
-			}
-		};
-
-		Fiber.yield();
-
-		f.setPostYield(null);
-	} else version(Windows) {
-		Fiber.yield();
-	}
-	else static assert(0);
-}
-
-version(cgi_use_fiber)
-void unregisterSource(Socket s) {
-	version(linux) {
-		epoll_event evt;
-		epoll_ctl(epfd, EPOLL_CTL_DEL, s.handle(), &evt);
-	} else version(Windows) {
-		// intentionally blank
-	}
-	else static assert(0);
-}
-
 // it is a class primarily for reference semantics
 // I might change this interface
 /// This is NOT ACTUALLY an input range! It is too different. Historical mistake kinda.
-class BufferedInputRange {
-	version(Posix)
-	this(int source, ubyte[] buffer = null) {
-		this(new Socket(cast(socket_t) source, AddressFamily.INET), buffer);
-	}
-
-	this(Socket source, ubyte[] buffer = null, bool allowGrowth = true) {
+private class BufferedInputRange {
+	this(RequestServer* requestServer, CgiSocket source, ubyte[] buffer = null, bool allowGrowth = true) {
 		// if they connect but never send stuff to us, we don't want it wasting the process
 		// so setting a time out
-		version(cgi_use_fiber)
+		if(requestServer && requestServer.actuallyUseFiber) {
 			source.blocking = false;
-		else
-			source.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"seconds"(3));
+		} else
+			{} // this space intentionally left blank
 
 		this.source = source;
 		if(buffer is null) {
@@ -5366,15 +5772,7 @@ class BufferedInputRange {
 		popFront(); // prime
 	}
 
-	version(cgi_use_fiber) {
-		bool registered;
-	}
-
 	void dispose() {
-		version(cgi_use_fiber) {
-			if(registered)
-				unregisterSource(source);
-		}
 	}
 
 	/**
@@ -5418,14 +5816,8 @@ class BufferedInputRange {
 			auto ret = source.receive(freeSpace);
 			if(ret == Socket.ERROR) {
 				if(wouldHaveBlocked()) {
-					version(cgi_use_fiber) {
-						registerEventWakeup(&registered, source, WakeupEvent.Read);
-						goto try_again;
-					} else {
-						// gonna treat a timeout here as a close
-						sourceClosed = true;
-						return;
-					}
+					source.yieldUntilReadable();
+					goto try_again;
 				}
 				version(Posix) {
 					import core.stdc.errno;
@@ -5488,15 +5880,15 @@ class BufferedInputRange {
 	ubyte[] underlyingBuffer;
 	bool allowGrowth;
 	ubyte[] view;
-	Socket source;
+	CgiSocket source;
 	bool sourceClosed;
 }
 
-private class FakeSocketForStdin : Socket {
+private class FakeSocketForStdin : CgiSocket {
 	import std.stdio;
 
 	this() {
-
+		super();
 	}
 
 	private bool closed;
@@ -5539,249 +5931,80 @@ private class FakeSocketForStdin : Socket {
 	}
 }
 
-import core.sync.semaphore;
 import core.atomic;
 
 /**
-	To use this thing:
-
-	---
-	void handler(Socket s) { do something... }
-	auto manager = new ListeningConnectionManager("127.0.0.1", 80, &handler, &delegateThatDropsPrivileges);
-	manager.listen();
-	---
-
-	The 4th parameter is optional.
-
-	I suggest you use BufferedInputRange(connection) to handle the input. As a packet
-	comes in, you will get control. You can just continue; though to fetch more.
-
-
-	FIXME: should I offer an event based async thing like netman did too? Yeah, probably.
+	This is for internal use only. It was previously public but never stabilized and now to become private.
+	It is a small adapter for the arsd.core event loop to distribute new connections across its worker thread pool.
 */
 class ListeningConnectionManager {
 	version(D_OpenD) mixin EnableSynchronization;
 
-	Semaphore semaphore;
-	Socket[256] queue;
-	shared(ubyte) nextIndexFront;
-	ubyte nextIndexBack;
-	shared(int) queueLength;
+	RequestServer* requestServer;
+	string protocol;
 
-	Socket acceptCancelable() {
-		version(Posix) {
-			import core.sys.posix.sys.select;
-			fd_set read_fds;
-			FD_ZERO(&read_fds);
-			int max = 0;
-			foreach(listener; listeners) {
-				FD_SET(listener.handle, &read_fds);
-				if(listener.handle > max)
-					max = listener.handle;
-			}
-			if(cancelfd != -1) {
-				FD_SET(cancelfd, &read_fds);
-				if(cancelfd > max)
-					max = cancelfd;
-			}
-			auto ret = select(max + 1, &read_fds, null, null, null);
-			if(ret == -1) {
-				import core.stdc.errno;
-				if(errno == EINTR)
-					return null;
-				else
-					throw new Exception("wtf select");
-			}
+	deprecated void listen() {
+		startAccepting();
+		runLoop();
+	}
 
-			if(cancelfd != -1 && FD_ISSET(cancelfd, &read_fds)) {
-				return null;
-			}
+	void runLoop() {
+		auto el = arsd.core.getThisThreadEventLoop();
 
-			foreach(listener; listeners) {
-				if(FD_ISSET(listener.handle, &read_fds))
-					return listener.accept();
-			}
+		el.run();
 
-			return null;
-		} else {
+		if(cleanup)
+			cleanup();
 
-			auto check = new SocketSet();
+	}
 
-			keep_looping:
-			check.reset();
+	void startAccepting() {
+		// note that arsd.core will ignore SIGPIPE
+
+		version(Windows) {
+			// please note these are overlapped sockets! so the accept just kicks things off
 			foreach(listener; listeners)
-				check.add(listener);
-
-			// just to check the stop flag on a kinda busy loop. i hate this FIXME
-			auto got = Socket.select(check, null, null, 3.seconds);
-			if(got > 0)
-				foreach(listener; listeners)
-					if(check.isSet(listener))
-						return listener.accept();
-			if(globalStopFlag)
-				return null;
-			else
-				goto keep_looping;
-		}
-	}
-
-	int defaultNumberOfThreads() {
-		import std.parallelism;
-		version(cgi_use_fiber) {
-			return totalCPUs * 2 + 1; // still chance some will be pointlessly blocked anyway
-		} else {
-			// I times 4 here because there's a good chance some will be blocked on i/o.
-			return totalCPUs * 4;
+				listener.accept();
 		}
 
-	}
+		foreach(listener; listeners) {
+			void upstreamDmdWorkaround(ListeningSocket listener) {
+				void doAccept() {
+					CgiSocket sn;
+					try
+						sn = listener.accept(); // don't need to do the acceptCancelable here since the epoll checks it better
+					catch(SocketAcceptException e) {
+						version(Posix) {
+							auto c = e.errorCode;
+							if(c == EBADF || c == EFAULT || c == EINVAL || c == ENOTSOCK)
+								throw e; // the listener is apparently broken, we can't recover from these
+							if(c == EMFILE || c == ENFILE || c == ENOBUFS || c == ENOMEM)
+								throw e; // these are in theory recoverable, like waiting for other requests to complete so resources are freed, but really it is just EINTR, EAGAIN, EWOULDBLOCK we can definitely recover from
+						}
+						return;
+					}
 
-	void listen() {
-		shared(int) loopBroken;
+					cloexec(sn);
+					if(this.tcp) {
+						// disable Nagle's algorithm to avoid a 40ms delay when we send/recv
+						// on the socket because we do some buffering internally. I think this helps,
+						// certainly does for small requests, and I think it does for larger ones too
+						sn.setOption(SocketOptionLevel.TCP, SocketOption.TCP_NODELAY, 1);
 
-		version(Posix) {
-			import core.sys.posix.signal;
-			signal(SIGPIPE, SIG_IGN);
-		}
+						sn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"seconds"(3));
+					}
 
-		version(linux) {
-			if(cancelfd == -1)
-				cancelfd = eventfd(0, 0);
-		}
-
-		version(cgi_no_threads) {
-			// NEVER USE THIS
-			// it exists only for debugging and other special occasions
-
-			// the thread mode is faster and less likely to stall the whole
-			// thing when a request is slow
-			while(!loopBroken && !globalStopFlag) {
-				auto sn = acceptCancelable();
-				if(sn is null) continue;
-				cloexec(sn);
-				try {
-					handler(sn);
-				} catch(Exception e) {
-					// if a connection goes wrong, we want to just say no, but try to carry on unless it is an Error of some sort (in which case, we'll die. You might want an external helper program to revive the server when it dies)
-					sn.close();
+					this.handler(sn, this.requestServer);
 				}
+
+				arsd.core.acceptConnectionsAmongstTaskRunners(listener.handle, &doAccept);
 			}
-		} else {
-
-			if(useFork) {
-				version(linux) {
-					//asm { int 3; }
-					fork();
-				}
-			}
-
-			version(cgi_use_fiber) {
-
-				version(Windows) {
-					// please note these are overlapped sockets! so the accept just kicks things off
-					foreach(listener; listeners)
-						listener.accept();
-				}
-
-				WorkerThread[] threads = new WorkerThread[](numberOfThreads);
-				foreach(i, ref thread; threads) {
-					thread = new WorkerThread(this, handler, cast(int) i);
-					thread.start();
-				}
-
-				bool fiber_crash_check() {
-					bool hasAnyRunning;
-					foreach(thread; threads) {
-						if(!thread.isRunning) {
-							thread.join();
-						} else hasAnyRunning = true;
-					}
-
-					return (!hasAnyRunning);
-				}
-
-
-				while(!globalStopFlag) {
-					Thread.sleep(1.seconds);
-					if(fiber_crash_check())
-						break;
-				}
-
-			} else {
-				semaphore = new Semaphore();
-
-				ConnectionThread[] threads = new ConnectionThread[](numberOfThreads);
-				foreach(i, ref thread; threads) {
-					thread = new ConnectionThread(this, handler, cast(int) i);
-					thread.start();
-				}
-
-				while(!loopBroken && !globalStopFlag) {
-					Socket sn;
-
-					bool crash_check() {
-						bool hasAnyRunning;
-						foreach(thread; threads) {
-							if(!thread.isRunning) {
-								thread.join();
-							} else hasAnyRunning = true;
-						}
-
-						return (!hasAnyRunning);
-					}
-
-
-					void accept_new_connection() {
-						sn = acceptCancelable();
-						if(sn is null) return;
-						cloexec(sn);
-						if(tcp) {
-							// disable Nagle's algorithm to avoid a 40ms delay when we send/recv
-							// on the socket because we do some buffering internally. I think this helps,
-							// certainly does for small requests, and I think it does for larger ones too
-							sn.setOption(SocketOptionLevel.TCP, SocketOption.TCP_NODELAY, 1);
-
-							sn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"seconds"(10));
-						}
-					}
-
-					void existing_connection_new_data() {
-						// wait until a slot opens up
-						// int waited = 0;
-						while(queueLength >= queue.length) {
-							Thread.sleep(1.msecs);
-							// waited ++;
-						}
-						// if(waited) {import std.stdio; writeln(waited);}
-						synchronized(this) {
-							queue[nextIndexBack] = sn;
-							nextIndexBack++;
-							atomicOp!"+="(queueLength, 1);
-						}
-						semaphore.notify();
-					}
-
-
-					accept_new_connection();
-					if(sn !is null)
-						existing_connection_new_data();
-					else if(sn is null && globalStopFlag) {
-						foreach(thread; threads) {
-							semaphore.notify();
-						}
-						Thread.sleep(50.msecs);
-					}
-
-					if(crash_check())
-						break;
-				}
-			}
-
-			// FIXME: i typically stop this with ctrl+c which never
-			// actually gets here. i need to do a sigint handler.
-			if(cleanup)
-				cleanup();
+			upstreamDmdWorkaround(listener);
 		}
+
+		requestServer.lcms ~= this;
+		if(requestServer.el)
+			requestServer.el.addAnchor(this);
 	}
 
 	//version(linux)
@@ -5790,9 +6013,9 @@ class ListeningConnectionManager {
 	bool tcp;
 	void delegate() cleanup;
 
-	private void function(Socket) fhandler;
-	private void dg_handler(Socket s) {
-		fhandler(s);
+	private void function(CgiSocket, RequestServer*) fhandler;
+	private void dg_handler(CgiSocket s, RequestServer* rs) {
+		fhandler(s, rs);
 	}
 
 	static struct ParsedListenSpec {
@@ -5851,67 +6074,73 @@ class ListeningConnectionManager {
 		return pls;
 	}
 
-	this(string[] listenSpec, void function(Socket) handler, void delegate() dropPrivs = null, bool useFork = cgi_use_fork_default, int numberOfThreads = 0) {
+	this(RequestServer* requestServer, string[] listenSpec, void function(CgiSocket, RequestServer*) handler) {
 		fhandler = handler;
-		this(listenSpec, &dg_handler, dropPrivs, useFork, numberOfThreads);
+		this(requestServer, listenSpec, &dg_handler);
 	}
-	this(string[] listenSpec, void delegate(Socket) handler, void delegate() dropPrivs = null, bool useFork = cgi_use_fork_default, int numberOfThreads = 0) {
+	this(RequestServer* requestServer, string[] listenSpec, void delegate(CgiSocket, RequestServer*) handler) {
 		auto pls = parseListenSpec(listenSpec);
 
-		this(pls.host, pls.port, handler, dropPrivs, useFork, numberOfThreads);
+		this(requestServer, pls.host, pls.port, handler);
 	}
 
-	this(string host, ushort port, void function(Socket) handler, void delegate() dropPrivs = null, bool useFork = cgi_use_fork_default, int numberOfThreads = 0) {
-		this([host], [port], handler, dropPrivs, useFork, numberOfThreads);
+	this(RequestServer* requestServer, string host, ushort port, void function(CgiSocket, RequestServer*) handler) {
+		this(requestServer, [host], [port], handler);
 	}
-	this(string host, ushort port, void delegate(Socket) handler, void delegate() dropPrivs = null, bool useFork = cgi_use_fork_default, int numberOfThreads = 0) {
-		this([host], [port], handler, dropPrivs, useFork, numberOfThreads);
+	this(RequestServer* requestServer, string host, ushort port, void delegate(CgiSocket, RequestServer*) handler) {
+		this(requestServer, [host], [port], handler);
 	}
 
-	this(string[] host, ushort[] port, void function(Socket) handler, void delegate() dropPrivs = null, bool useFork = cgi_use_fork_default, int numberOfThreads = 0) {
+	this(RequestServer* requestServer, string[] host, ushort[] port, void function(CgiSocket, RequestServer*) handler) {
 		fhandler = handler;
-		this(host, port, &dg_handler, dropPrivs, useFork, numberOfThreads);
+		this(requestServer, host, port, &dg_handler);
 	}
 
-	this(string[] host, ushort[] port, void delegate(Socket) handler, void delegate() dropPrivs = null, bool useFork = cgi_use_fork_default, int numberOfThreads = 0) {
+	this(RequestServer* requestServer, string[] host, ushort[] port, void delegate(CgiSocket, RequestServer*) handler) {
 		assert(host.length == port.length);
 
+		this.requestServer = requestServer;
 		this.handler = handler;
-		this.useFork = useFork;
-		this.numberOfThreads = numberOfThreads ? numberOfThreads : defaultNumberOfThreads();
 
 		listeners.reserve(host.length);
 
+		assert(requestServer !is null);
+
+		void delegate() cleanupLocal;
 		foreach(i; 0 .. host.length)
 			if(host[i] == "localhost") {
-				listeners ~= startListening("127.0.0.1", port[i], tcp, cleanup, 128, dropPrivs);
-				listeners ~= startListening("::1", port[i], tcp, cleanup, 128, dropPrivs);
+				listeners ~= startListening(this, requestServer, "127.0.0.1", port[i], tcp, cleanupLocal, 128);
+				allCleanups ~= cleanupLocal;
+				listeners ~= startListening(this, requestServer, "::1", port[i], tcp, cleanupLocal, 128);
+				allCleanups ~= cleanupLocal;
 			} else {
-				listeners ~= startListening(host[i], port[i], tcp, cleanup, 128, dropPrivs);
+				listeners ~= startListening(this, requestServer, host[i], port[i], tcp, cleanupLocal, 128);
+				allCleanups ~= cleanupLocal;
 			}
 
-		version(cgi_use_fiber)
-		if(useFork) {
-			foreach(listener; listeners)
-				listener.blocking = false;
-		}
+		foreach(listener; listeners)
+			listener.blocking = false;
 
-		// this is the UI control thread and thus gets more priority
-		Thread.getThis.priority = Thread.PRIORITY_MAX;
+		this.cleanup = &cleanupAll;
 	}
 
-	Socket[] listeners;
-	void delegate(Socket) handler;
+	ListeningSocket[] listeners;
+	void delegate(CgiSocket, RequestServer*) handler;
 
-	immutable bool useFork;
-	int numberOfThreads;
+	private void delegate()[] allCleanups;
+	private void cleanupAll() {
+		foreach(c; allCleanups) {
+			if(c)
+				c();
+		}
+	}
 }
 
-Socket startListening(string host, ushort port, ref bool tcp, ref void delegate() cleanup, int backQueue, void delegate() dropPrivs) {
-	Socket listener;
+ListeningSocket startListening(ListeningConnectionManager lcm, RequestServer* requestServer, string host, ushort port, ref bool tcp, ref void delegate() cleanup, int backQueue) {
+	ListeningSocket listener;
 	if(host.startsWith("unix:")) {
 		version(Posix) {
-			listener = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+			listener = new ListeningSocket(lcm, requestServer, AddressFamily.UNIX, SocketType.STREAM);
 			cloexec(listener);
 			string filename = host["unix:".length .. $].idup;
 			listener.bind(new UnixAddress(filename));
@@ -5926,7 +6155,7 @@ Socket startListening(string host, ushort port, ref bool tcp, ref void delegate(
 		}
 	} else if(host.startsWith("abstract:")) {
 		version(linux) {
-			listener = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+			listener = new ListeningSocket(lcm, requestServer, AddressFamily.UNIX, SocketType.STREAM);
 			cloexec(listener);
 			string filename = "\0" ~ host["abstract:".length .. $];
 			import std.stdio; stderr.writeln("Listening to abstract unix domain socket: ", host["abstract:".length .. $]);
@@ -5937,14 +6166,7 @@ Socket startListening(string host, ushort port, ref bool tcp, ref void delegate(
 		}
 	} else {
 		auto address = host.length ? parseAddress(host, port) : new InternetAddress(port);
-		version(cgi_use_fiber) {
-			version(Windows)
-				listener = new PseudoblockingOverlappedSocket(AddressFamily.INET, SocketType.STREAM);
-			else
-				listener = new Socket(address.addressFamily, SocketType.STREAM);
-		} else {
-			listener = new Socket(address.addressFamily, SocketType.STREAM);
-		}
+		listener = new ListeningSocket(lcm, requestServer, address.addressFamily, SocketType.STREAM);
 		cloexec(listener);
 		listener.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
 		if(address.addressFamily == AddressFamily.INET6)
@@ -5958,28 +6180,24 @@ Socket startListening(string host, ushort port, ref bool tcp, ref void delegate(
 
 	listener.listen(backQueue);
 
-	if (dropPrivs !is null) // can be null, backwards compatibility
-		dropPrivs();
-
 	return listener;
 }
 
 // helper function to send a lot to a socket. Since this blocks for the buffer (possibly several times), you should probably call it in a separate thread or something.
-void sendAll(Socket s, const(void)[] data, string file = __FILE__, size_t line = __LINE__) {
+void sendAll(CgiSocket s, const(void)[] data, string file = __FILE__, size_t line = __LINE__) {
 	if(data.length == 0) return;
 	ptrdiff_t amount;
 	//import std.stdio; writeln("***",cast(string) data,"///");
 	do {
 		amount = s.send(data);
 		if(amount == Socket.ERROR) {
-			version(cgi_use_fiber) {
-				if(wouldHaveBlocked()) {
-					bool registered = true;
-					registerEventWakeup(&registered, s, WakeupEvent.Write);
-					continue;
-				}
+			if(wouldHaveBlocked()) {
+				s.yieldUntilWritable();
+				continue;
 			}
 			throw new ConnectionException(s, lastSocketError, file, line);
+		} else if(amount == 0) {
+			throw new ConnectionException(s, "Connection closed", file, line);
 		}
 		assert(amount > 0);
 
@@ -5988,8 +6206,8 @@ void sendAll(Socket s, const(void)[] data, string file = __FILE__, size_t line =
 }
 
 class ConnectionException : Exception {
-	Socket socket;
-	this(Socket s, string msg, string file = __FILE__, size_t line = __LINE__) {
+	CgiSocket socket;
+	this(CgiSocket s, string msg, string file = __FILE__, size_t line = __LINE__) {
 		this.socket = s;
 		super(msg, file, line);
 	}
@@ -6001,254 +6219,9 @@ class HttpVersionNotSupportedException : Exception {
 	}
 }
 
-alias void delegate(Socket) CMT;
+alias void delegate(CgiSocket, RequestServer*) CMT;
 
 import core.thread;
-/+
-	cgi.d now uses a hybrid of event i/o and threads at the top level.
-
-	Top level thread is responsible for accepting sockets and selecting on them.
-
-	It then indicates to a child that a request is pending, and any random worker
-	thread that is free handles it. It goes into blocking mode and handles that
-	http request to completion.
-
-	At that point, it goes back into the waiting queue.
-
-
-	This concept is only implemented on Linux. On all other systems, it still
-	uses the worker threads and semaphores (which is perfectly fine for a lot of
-	things! Just having a great number of keep-alive connections will break that.)
-
-
-	So the algorithm is:
-
-	select(accept, event, pending)
-		if accept -> send socket to free thread, if any. if not, add socket to queue
-		if event -> send the signaling thread a socket from the queue, if not, mark it free
-			- event might block until it can be *written* to. it is a fifo sending socket fds!
-
-	A worker only does one http request at a time, then signals its availability back to the boss.
-
-	The socket the worker was just doing should be added to the one-off epoll read. If it is closed,
-	great, we can get rid of it. Otherwise, it is considered `pending`. The *kernel* manages that; the
-	actual FD will not be kept out here.
-
-	So:
-		queue = sockets we know are ready to read now, but no worker thread is available
-		idle list = worker threads not doing anything else. they signal back and forth
-
-	the workers all read off the event fd. This is the semaphore wait
-
-	the boss waits on accept or other sockets read events (one off! and level triggered). If anything happens wrt ready read,
-	it puts it in the queue and writes to the event fd.
-
-	The child could put the socket back in the epoll thing itself.
-
-	The child needs to be able to gracefully handle being given a socket that just closed with no work.
-+/
-class ConnectionThread : Thread {
-	this(ListeningConnectionManager lcm, CMT dg, int myThreadNumber) {
-		this.lcm = lcm;
-		this.dg = dg;
-		this.myThreadNumber = myThreadNumber;
-		super(&run);
-	}
-
-	void run() {
-		while(true) {
-			// so if there's a bunch of idle keep-alive connections, it can
-			// consume all the worker threads... just sitting there.
-			lcm.semaphore.wait();
-			if(globalStopFlag)
-				return;
-			Socket socket;
-			synchronized(lcm) {
-				auto idx = lcm.nextIndexFront;
-				socket = lcm.queue[idx];
-				lcm.queue[idx] = null;
-				atomicOp!"+="(lcm.nextIndexFront, 1);
-				atomicOp!"-="(lcm.queueLength, 1);
-			}
-			try {
-			//import std.stdio; writeln(myThreadNumber, " taking it");
-				dg(socket);
-				/+
-				if(socket.isAlive) {
-					// process it more later
-					version(linux) {
-						import core.sys.linux.epoll;
-						epoll_event ev;
-						ev.events = EPOLLIN | EPOLLONESHOT | EPOLLET;
-						ev.data.fd = socket.handle;
-						import std.stdio; writeln("adding");
-						if(epoll_ctl(lcm.epoll_fd, EPOLL_CTL_ADD, socket.handle, &ev) == -1) {
-							if(errno == EEXIST) {
-								ev.events = EPOLLIN | EPOLLONESHOT | EPOLLET;
-								ev.data.fd = socket.handle;
-								if(epoll_ctl(lcm.epoll_fd, EPOLL_CTL_MOD, socket.handle, &ev) == -1)
-									throw new Exception("epoll_ctl " ~ to!string(errno));
-							} else
-								throw new Exception("epoll_ctl " ~ to!string(errno));
-						}
-						//import std.stdio; writeln("keep alive");
-						// writing to this private member is to prevent the GC from closing my precious socket when I'm trying to use it later
-						__traits(getMember, socket, "sock") = cast(socket_t) -1;
-					} else {
-						continue; // hope it times out in a reasonable amount of time...
-					}
-				}
-				+/
-			} catch(ConnectionClosedException e) {
-				// can just ignore this, it is fairly normal
-				socket.close();
-			} catch(Throwable e) {
-				import std.stdio; stderr.rawWrite(e.toString); stderr.rawWrite("\n");
-				socket.close();
-			}
-		}
-	}
-
-	ListeningConnectionManager lcm;
-	CMT dg;
-	int myThreadNumber;
-}
-
-version(cgi_use_fiber)
-class WorkerThread : Thread {
-	this(ListeningConnectionManager lcm, CMT dg, int myThreadNumber) {
-		this.lcm = lcm;
-		this.dg = dg;
-		this.myThreadNumber = myThreadNumber;
-		super(&run);
-	}
-
-	version(Windows)
-	void run() {
-		auto timeout = INFINITE;
-		PseudoblockingOverlappedSocket key;
-		OVERLAPPED* overlapped;
-		DWORD bytes;
-		while(!globalStopFlag && GetQueuedCompletionStatus(iocp, &bytes, cast(PULONG_PTR) &key, &overlapped, timeout)) {
-			if(key is null)
-				continue;
-			key.lastAnswer = bytes;
-			if(key.fiber) {
-				key.fiber.proceed();
-			} else {
-				// we have a new connection, issue the first receive on it and issue the next accept
-
-				auto sn = key.accepted;
-
-				key.accept();
-
-				cloexec(sn);
-				if(lcm.tcp) {
-					// disable Nagle's algorithm to avoid a 40ms delay when we send/recv
-					// on the socket because we do some buffering internally. I think this helps,
-					// certainly does for small requests, and I think it does for larger ones too
-					sn.setOption(SocketOptionLevel.TCP, SocketOption.TCP_NODELAY, 1);
-
-					sn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"seconds"(10));
-				}
-
-				dg(sn);
-			}
-		}
-		//SleepEx(INFINITE, TRUE);
-	}
-
-	version(linux)
-	void run() {
-
-		import core.sys.linux.epoll;
-		epfd = epoll_create1(EPOLL_CLOEXEC);
-		if(epfd == -1)
-			throw new Exception("epoll_create1 " ~ to!string(errno));
-		scope(exit) {
-			import core.sys.posix.unistd;
-			close(epfd);
-		}
-
-		{
-			epoll_event ev;
-			ev.events = EPOLLIN;
-			ev.data.fd = cancelfd;
-			epoll_ctl(epfd, EPOLL_CTL_ADD, cancelfd, &ev);
-		}
-
-		foreach(listener; lcm.listeners) {
-			epoll_event ev;
-			ev.events = EPOLLIN | EPOLLEXCLUSIVE; // EPOLLEXCLUSIVE is only available on kernels since like 2017 but that's prolly good enough.
-			ev.data.fd = listener.handle;
-			if(epoll_ctl(epfd, EPOLL_CTL_ADD, listener.handle, &ev) == -1)
-				throw new Exception("epoll_ctl " ~ to!string(errno));
-		}
-
-
-
-		while(!globalStopFlag) {
-			Socket sn;
-
-			epoll_event[64] events;
-			auto nfds = epoll_wait(epfd, events.ptr, events.length, -1);
-			if(nfds == -1) {
-				if(errno == EINTR)
-					continue;
-				throw new Exception("epoll_wait " ~ to!string(errno));
-			}
-
-			outer: foreach(idx; 0 .. nfds) {
-				auto flags = events[idx].events;
-
-				if(cast(size_t) events[idx].data.ptr == cast(size_t) cancelfd) {
-					globalStopFlag = true;
-					//import std.stdio; writeln("exit heard");
-					break;
-				} else {
-					foreach(listener; lcm.listeners) {
-						if(cast(size_t) events[idx].data.ptr == cast(size_t) listener.handle) {
-							//import std.stdio; writeln(myThreadNumber, " woken up ", flags);
-							// this try/catch is because it is set to non-blocking mode
-							// and Phobos' stupid api throws an exception instead of returning
-							// if it would block. Why would it block? because a forked process
-							// might have beat us to it, but the wakeup event thundered our herds.
-								try
-								sn = listener.accept(); // don't need to do the acceptCancelable here since the epoll checks it better
-								catch(SocketAcceptException e) { continue outer; }
-
-							cloexec(sn);
-							if(lcm.tcp) {
-								// disable Nagle's algorithm to avoid a 40ms delay when we send/recv
-								// on the socket because we do some buffering internally. I think this helps,
-								// certainly does for small requests, and I think it does for larger ones too
-								sn.setOption(SocketOptionLevel.TCP, SocketOption.TCP_NODELAY, 1);
-
-								sn.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"seconds"(10));
-							}
-
-							dg(sn);
-							continue outer;
-						} else {
-							// writeln(events[idx].data.ptr);
-						}
-					}
-
-					if(cast(size_t) events[idx].data.ptr < 1024) {
-						throw arsd.core.ArsdException!"this doesn't look like a fiber pointer... "(cast(size_t) events[idx].data.ptr);
-					}
-					auto fiber = cast(CgiFiber) events[idx].data.ptr;
-					fiber.proceed();
-				}
-			}
-		}
-	}
-
-	ListeningConnectionManager lcm;
-	CMT dg;
-	int myThreadNumber;
-}
-
 
 /* Done with network helper */
 
@@ -6463,183 +6436,184 @@ ByChunkRange byChunk(BufferedInputRange ir, size_t atMost) {
 	};
 }
 
-version(cgi_with_websocket) {
-	// http://tools.ietf.org/html/rfc6455
+// http://tools.ietf.org/html/rfc6455
 
-	public import arsd.core : WebSocketOpcode, WebSocketFrame;
+public import arsd.core : WebSocketOpcode, WebSocketFrame;
 
-	/++
-		WEBSOCKET SUPPORT:
+/++
+	WEBSOCKET SUPPORT:
 
-		Full example:
-		---
-			import arsd.cgi;
+	Full example:
+	---
+		import arsd.cgi;
 
-			void websocketEcho(Cgi cgi) {
-				if(cgi.websocketRequested()) {
-					if(cgi.origin != "http://arsdnet.net")
-						throw new Exception("bad origin");
-					auto websocket = cgi.acceptWebsocket();
+		void websocketEcho(Cgi cgi) {
+			if(cgi.websocketRequested()) {
+				if(cgi.origin != "http://arsdnet.net")
+					throw new Exception("bad origin");
+				auto websocket = cgi.acceptWebsocket();
 
-					websocket.send("hello");
-					websocket.send(" world!");
+				websocket.send("hello");
+				websocket.send(" world!");
 
-					auto msg = websocket.recv();
-					while(msg.opcode != WebSocketOpcode.close) {
-						if(msg.opcode == WebSocketOpcode.text) {
-							websocket.send(msg.textData);
-						} else if(msg.opcode == WebSocketOpcode.binary) {
-							websocket.send(msg.data);
-						}
-
-						msg = websocket.recv();
+				auto msg = websocket.recv();
+				while(msg.opcode != WebSocketOpcode.close) {
+					if(msg.opcode == WebSocketOpcode.text) {
+						websocket.send(msg.textData);
+					} else if(msg.opcode == WebSocketOpcode.binary) {
+						websocket.send(msg.data);
 					}
 
-					websocket.close();
-				} else {
-					cgi.write("You are loading the websocket endpoint in a browser instead of a websocket client. Use a websocket client on this url instead.\n", true);
+					msg = websocket.recv();
 				}
+
+				websocket.close();
+			} else {
+				cgi.write("You are loading the websocket endpoint in a browser instead of a websocket client. Use a websocket client on this url instead.\n", true);
 			}
-
-			mixin GenericMain!websocketEcho;
-		---
-	+/
-
-	class WebSocket : arsd.core.WebSocketBase {
-		Cgi cgi;
-
-		private this(Cgi cgi) {
-			this.cgi = cgi;
-
-			Socket socket = cgi.idlol.source;
-			socket.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"minutes"(5));
 		}
 
-		// returns true if data available, false if it timed out
-		bool recvAvailable(Duration timeout = dur!"msecs"(0)) {
-			if(!waitForNextMessageWouldBlock())
-				return true;
-			if(isDataPending(timeout))
-				return true; // this is kinda a lie.
+		mixin GenericMain!websocketEcho;
+	---
++/
 
+class WebSocket : arsd.core.WebSocketBase {
+	Cgi cgi;
+
+	private this(Cgi cgi) {
+		this.cgi = cgi;
+
+		CgiSocket socket = cgi.idlol.source;
+		socket.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, dur!"minutes"(5));
+	}
+
+	// returns true if data available, false if it timed out
+	bool recvAvailable(Duration timeout = dur!"msecs"(0)) {
+		if(!waitForNextMessageWouldBlock())
+			return true;
+		if(isDataPending(timeout))
+			return true; // this is kinda a lie.
+
+		return false;
+	}
+
+	public override bool lowLevelReceive() {
+		auto bfr = cgi.idlol;
+		top:
+		auto got = bfr.front;
+		if(got.length) {
+			if(receiveBuffer.length < receiveBufferUsedLength + got.length)
+				receiveBuffer.length += receiveBufferUsedLength + got.length;
+
+			receiveBuffer[receiveBufferUsedLength .. receiveBufferUsedLength + got.length] = got[];
+			receiveBufferUsedLength += got.length;
+			bfr.consume(got.length);
+
+			return true;
+		}
+
+		if(bfr.sourceClosed) {
 			return false;
 		}
 
-		public override bool lowLevelReceive() {
-			auto bfr = cgi.idlol;
-			top:
-			auto got = bfr.front;
-			if(got.length) {
-				if(receiveBuffer.length < receiveBufferUsedLength + got.length)
-					receiveBuffer.length += receiveBufferUsedLength + got.length;
-
-				receiveBuffer[receiveBufferUsedLength .. receiveBufferUsedLength + got.length] = got[];
-				receiveBufferUsedLength += got.length;
-				bfr.consume(got.length);
-
-				return true;
-			}
-
-			if(bfr.sourceClosed) {
-				return false;
-			}
-
-			bfr.popFront(0);
-			if(bfr.sourceClosed) {
-				return false;
-			}
-			goto top;
-		}
-
-
-		override bool isDataPending(Duration timeout = 0.seconds) {
-			Socket socket = cgi.idlol.source;
-
-			auto check = new SocketSet();
-			check.add(socket);
-
-			auto got = Socket.select(check, null, null, timeout);
-			if(got > 0)
-				return true;
+		bfr.popFront(0);
+		if(bfr.sourceClosed) {
 			return false;
 		}
-
-		// note: this blocks
-		WebSocketFrame recv() {
-			return waitForNextMessage();
-		}
-
-
-
-
-		protected override void llshutdown() {
-			cgi.close();
-		}
-
-		protected override void llclose() {}
-
-		protected override void llsend(ubyte[] data) {
-			cgi.write(data);
-			cgi.flush();
-		}
-
-		override void unregisterAsActiveSocket() {}
-		override WebSocketFrame waitGotNothing() {
-			throw new ConnectionClosedException("Websocket receive timed out");
-		}
-		override bool connectionClosedInMiddleOfMessage() {
-			throw new ConnectionClosedException("Connection closed in middle of message");
-		}
+		goto top;
 	}
 
-	/++
-		Returns true if the request headers are asking for a websocket upgrade.
 
-		If this returns true, and you want to accept it, call [acceptWebsocket].
-	+/
-	bool websocketRequested(Cgi cgi) {
-		return
-			"sec-websocket-key" in cgi.requestHeaders
-			&&
-			"connection" in cgi.requestHeaders &&
-				cgi.requestHeaders["connection"].asLowerCase().canFind("upgrade")
-			&&
-			"upgrade" in cgi.requestHeaders &&
-				cgi.requestHeaders["upgrade"].asLowerCase().equal("websocket")
-			;
+	override bool isDataPending(Duration timeout = 0.seconds) {
+		CgiSocket socket = cgi.idlol.source;
+
+		if(socket is null || socket.handle == INVALID_CGI_CONNECTION_HANDLE)
+			throw new Exception("using closed websocket");
+
+		auto check = new SocketSet();
+		check.add(socket);
+
+		auto got = Socket.select(check, null, null, timeout);
+		if(got > 0)
+			return true;
+		return false;
 	}
 
-	/++
-		If [websocketRequested], you can call this to accept it and upgrade the connection. It returns the new [WebSocket] object you use for future communication on this connection; the `cgi` object should no longer be used.
-	+/
-	WebSocket acceptWebsocket(Cgi cgi) {
-		assert(!cgi.closed);
-		assert(!cgi.outputtedResponseData);
-		cgi.setResponseStatus("101 Switching Protocols");
-		cgi.header("Upgrade: WebSocket");
-		cgi.header("Connection: upgrade");
+	// note: this blocks
+	WebSocketFrame recv() {
+		return waitForNextMessage();
+	}
 
-		string key = cgi.requestHeaders["sec-websocket-key"];
-		key ~= "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"; // the defined guid from the websocket spec
 
-		import std.digest.sha;
-		auto hash = sha1Of(key);
-		auto accept = Base64.encode(hash);
 
-		cgi.header(("Sec-WebSocket-Accept: " ~ accept).idup);
 
-		cgi.websocketMode = true;
-		cgi.write("");
+	protected override void llshutdown() {
+		cgi.close();
+	}
 
+	protected override void llclose() {}
+
+	protected override void llsend(ubyte[] data) {
+		cgi.write(data);
 		cgi.flush();
-
-		auto ws = new WebSocket(cgi);
-		ws.readyState_ = WebSocket.OPEN;
-		return ws;
 	}
 
-	// FIXME get websocket to work on other modes, not just embedded_httpd
+	override void unregisterAsActiveSocket() {}
+	override WebSocketFrame waitGotNothing() {
+		throw new ConnectionClosedException("Websocket receive timed out");
+	}
+	override bool connectionClosedInMiddleOfMessage() {
+		throw new ConnectionClosedException("Connection closed in middle of message");
+	}
 }
+
+/++
+	Returns true if the request headers are asking for a websocket upgrade.
+
+	If this returns true, and you want to accept it, call [acceptWebsocket].
++/
+bool websocketRequested(Cgi cgi) {
+	return
+		"sec-websocket-key" in cgi.requestHeaders
+		&&
+		"connection" in cgi.requestHeaders &&
+			cgi.requestHeaders["connection"].asLowerCase().canFind("upgrade")
+		&&
+		"upgrade" in cgi.requestHeaders &&
+			cgi.requestHeaders["upgrade"].asLowerCase().equal("websocket")
+		;
+}
+
+/++
+	If [websocketRequested], you can call this to accept it and upgrade the connection. It returns the new [WebSocket] object you use for future communication on this connection; the `cgi` object should no longer be used.
++/
+WebSocket acceptWebsocket(Cgi cgi) {
+	assert(!cgi.closed);
+	assert(!cgi.outputtedResponseData);
+	cgi.setResponseStatus("101 Switching Protocols");
+	cgi.header("Upgrade: WebSocket");
+	cgi.header("Connection: upgrade");
+
+	string key = cgi.requestHeaders["sec-websocket-key"];
+	key ~= "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"; // the defined guid from the websocket spec
+
+	import std.digest.sha;
+	auto hash = sha1Of(key);
+	auto accept = Base64.encode(hash);
+
+	cgi.header(("Sec-WebSocket-Accept: " ~ accept).idup);
+
+	cgi.websocketMode = true;
+	cgi.write("");
+
+	cgi.flush();
+
+	auto ws = new WebSocket(cgi);
+	ws.readyState_ = WebSocket.OPEN;
+	return ws;
+}
+
+// FIXME get websocket to work on other modes, not just embedded_httpd
 
 
 version(Windows)
@@ -6669,17 +6643,16 @@ version(Posix) {
 
 // template for laziness
 void startAddonServer()(string arg) {
-	version(OSX) {
-		assert(0, "Not implemented");
-	} else version(iOS) {
-		assert(0, "Not implemented");
-	} else version(linux) {
+	import std.process;
+	import std.file;
+
+	version(Posix) {
 		import core.sys.posix.unistd;
 		pid_t pid;
 		const(char)*[16] args;
 		args[0] = "ARSD_CGI_ADDON_SERVER";
 		args[1] = arg.ptr;
-		posix_spawn(&pid, "/proc/self/exe",
+		posix_spawn(&pid, std.file.thisExePath.toStringz,
 			null,
 			null,
 			args.ptr,
@@ -6725,28 +6698,6 @@ void startAddonServer()(string arg) {
 }
 
 // template for laziness
-/*
-	The websocket server is a single-process, single-thread, event
-	I/O thing. It is passed websockets from other CGI processes
-	and is then responsible for handling their messages and responses.
-	Note that the CGI process is responsible for websocket setup,
-	including authentication, etc.
-
-	It also gets data sent to it by other processes and is responsible
-	for distributing that, as necessary.
-*/
-void runWebsocketServer()() {
-	assert(0, "not implemented");
-}
-
-void sendToWebsocketServer(WebSocket ws, string group) {
-	assert(0, "not implemented");
-}
-
-void sendToWebsocketServer(string content, string group) {
-	assert(0, "not implemented");
-}
-
 
 void runEventServer()() {
 	runAddonServer("/tmp/arsd_cgi_event_server", new EventSourceServerImplementation());
@@ -6754,6 +6705,10 @@ void runEventServer()() {
 
 void runTimerServer()() {
 	runAddonServer("/tmp/arsd_scheduled_job_server", new ScheduledJobServerImplementation());
+}
+
+void runSessionServer()() {
+	runAddonServer("/tmp/arsd_session_server", new BasicDataServerImplementation());
 }
 
 version(Posix) {
@@ -6840,9 +6795,103 @@ void closeLocalServerConnection(LocalServerConnectionHandle handle) {
 		CloseHandle(handle);
 }
 
-void runSessionServer()() {
-	runAddonServer("/tmp/arsd_session_server", new BasicDataServerImplementation());
+version(with_addon_servers)
+// copied from the web and ported from C
+// see https://stackoverflow.com/questions/2358684/can-i-share-a-file-descriptor-to-another-process-on-linux-or-are-they-local-to-t
+ssize_t write_fd(int fd, void *ptr, size_t nbytes, int sendfd) {
+	msghdr msg;
+	iovec[1] iov;
+
+	version(OSX) {
+		//msg.msg_accrights = cast(cattr_t) &sendfd;
+		//msg.msg_accrightslen = int.sizeof;
+	} else version(Android) {
+	} else {
+		union ControlUnion {
+			cmsghdr cm;
+			char[CMSG_SPACE(int.sizeof)] control;
+		}
+
+		ControlUnion control_un;
+		cmsghdr* cmptr;
+
+		msg.msg_control = control_un.control.ptr;
+		msg.msg_controllen = control_un.control.length;
+
+		cmptr = CMSG_FIRSTHDR(&msg);
+		cmptr.cmsg_len = CMSG_LEN(int.sizeof);
+		cmptr.cmsg_level = SOL_SOCKET;
+		cmptr.cmsg_type = SCM_RIGHTS;
+		*(cast(int *) CMSG_DATA(cmptr)) = sendfd;
+	}
+
+	msg.msg_name = null;
+	msg.msg_namelen = 0;
+
+	iov[0].iov_base = ptr;
+	iov[0].iov_len = nbytes;
+	msg.msg_iov = iov.ptr;
+	msg.msg_iovlen = 1;
+
+	return sendmsg(fd, &msg, 0);
 }
+
+version(with_addon_servers)
+// copied from the web and ported from C
+ssize_t read_fd(int fd, void *ptr, size_t nbytes, int *recvfd) {
+	msghdr msg;
+	iovec[1] iov;
+	ssize_t n;
+	int newfd;
+
+	version(OSX) {
+		//msg.msg_accrights = cast(cattr_t) recvfd;
+		//msg.msg_accrightslen = int.sizeof;
+	} else version(Android) {
+	} else {
+		union ControlUnion {
+			cmsghdr cm;
+			char[CMSG_SPACE(int.sizeof)] control;
+		}
+		ControlUnion control_un;
+		cmsghdr* cmptr;
+
+		msg.msg_control = control_un.control.ptr;
+		msg.msg_controllen = control_un.control.length;
+	}
+
+	msg.msg_name = null;
+	msg.msg_namelen = 0;
+
+	iov[0].iov_base = ptr;
+	iov[0].iov_len = nbytes;
+	msg.msg_iov = iov.ptr;
+	msg.msg_iovlen = 1;
+
+	if ( (n = recvmsg(fd, &msg, 0)) <= 0)
+		return n;
+
+	version(OSX) {
+		//if(msg.msg_accrightslen != int.sizeof)
+			//*recvfd = -1;
+	} else version(Android) {
+	} else {
+		if ( (cmptr = CMSG_FIRSTHDR(&msg)) != null &&
+				cmptr.cmsg_len == CMSG_LEN(int.sizeof)) {
+			if (cmptr.cmsg_level != SOL_SOCKET)
+				throw new Exception("control level != SOL_SOCKET");
+			if (cmptr.cmsg_type != SCM_RIGHTS)
+				throw new Exception("control type != SCM_RIGHTS");
+			*recvfd = *(cast(int *) CMSG_DATA(cmptr));
+		} else
+			*recvfd = -1;       /* descriptor was not passed */
+	}
+
+	return n;
+}
+/* end read_fd */
+
+
 
 import core.stdc.errno;
 
@@ -7035,7 +7084,7 @@ private void deserialize(T)(scope ubyte[] delegate(int sz) get, scope void deleg
 
 		T t = cast(T) get(len * cast(int) typeof(T.init[0]).sizeof);
 
-		dg(t);
+		dg(t.idup);
 	} else static if(is(T == E[], E)) {
 		T t;
 		int len;
@@ -7117,9 +7166,6 @@ interface SessionObject {}
 
 private immutable void delegate(string[])[string] scheduledJobHandlers;
 private immutable void delegate(string[])[string] websocketServers;
-
-version(with_breaking_cgi_features)
-mixin(q{
 
 mixin template ImplementRpcClientInterface(T, string serverPath, string cmdArg) {
 	static import std.traits;
@@ -7882,12 +7928,12 @@ interface EventSourceServer {
 			Officially stabilised on November 23, 2023 (dub v11.4). It actually worked pretty well in its original design.
 	+/
 	public static void sendEvent(string url, string event, string data, int lifetime) {
+		EventSourceServerImplementation.SendableEvent sev;
+		sev.populate(url, event, data, lifetime);
+
 		auto s = openLocalServerConnection("/tmp/arsd_cgi_event_server", "--event-server");
 		scope(exit)
 			closeLocalServerConnection(s);
-
-		EventSourceServerImplementation.SendableEvent sev;
-		sev.populate(url, event, data, lifetime);
 
 		version(Posix) {
 			auto ret = send(s, &sev, sev.sizeof, 0);
@@ -8201,7 +8247,7 @@ void runAddonServer(EIS)(string localListenerName, EIS eis) if(is(EIS : EventIoS
 		}
 
 		if(bind(sock, cast(sockaddr*) &addr, addr.sizeof) == -1)
-			throw new Exception("bind " ~ to!string(errno));
+			throw new Exception("addon server bind " ~ to!string(errno));
 
 		if(listen(sock, 128) == -1)
 			throw new Exception("listen " ~ to!string(errno));
@@ -8417,118 +8463,6 @@ void runAddonServer(EIS)(string localListenerName, EIS eis) if(is(EIS : EventIoS
 	} else static assert(0);
 }
 
-
-version(with_sendfd)
-// copied from the web and ported from C
-// see https://stackoverflow.com/questions/2358684/can-i-share-a-file-descriptor-to-another-process-on-linux-or-are-they-local-to-t
-ssize_t write_fd(int fd, void *ptr, size_t nbytes, int sendfd) {
-	msghdr msg;
-	iovec[1] iov;
-
-	version(OSX) {
-		//msg.msg_accrights = cast(cattr_t) &sendfd;
-		//msg.msg_accrightslen = int.sizeof;
-	} else version(Android) {
-	} else {
-		union ControlUnion {
-			cmsghdr cm;
-			char[CMSG_SPACE(int.sizeof)] control;
-		}
-
-		ControlUnion control_un;
-		cmsghdr* cmptr;
-
-		msg.msg_control = control_un.control.ptr;
-		msg.msg_controllen = control_un.control.length;
-
-		cmptr = CMSG_FIRSTHDR(&msg);
-		cmptr.cmsg_len = CMSG_LEN(int.sizeof);
-		cmptr.cmsg_level = SOL_SOCKET;
-		cmptr.cmsg_type = SCM_RIGHTS;
-		*(cast(int *) CMSG_DATA(cmptr)) = sendfd;
-	}
-
-	msg.msg_name = null;
-	msg.msg_namelen = 0;
-
-	iov[0].iov_base = ptr;
-	iov[0].iov_len = nbytes;
-	msg.msg_iov = iov.ptr;
-	msg.msg_iovlen = 1;
-
-	return sendmsg(fd, &msg, 0);
-}
-
-version(with_sendfd)
-// copied from the web and ported from C
-ssize_t read_fd(int fd, void *ptr, size_t nbytes, int *recvfd) {
-	msghdr msg;
-	iovec[1] iov;
-	ssize_t n;
-	int newfd;
-
-	version(OSX) {
-		//msg.msg_accrights = cast(cattr_t) recvfd;
-		//msg.msg_accrightslen = int.sizeof;
-	} else version(Android) {
-	} else {
-		union ControlUnion {
-			cmsghdr cm;
-			char[CMSG_SPACE(int.sizeof)] control;
-		}
-		ControlUnion control_un;
-		cmsghdr* cmptr;
-
-		msg.msg_control = control_un.control.ptr;
-		msg.msg_controllen = control_un.control.length;
-	}
-
-	msg.msg_name = null;
-	msg.msg_namelen = 0;
-
-	iov[0].iov_base = ptr;
-	iov[0].iov_len = nbytes;
-	msg.msg_iov = iov.ptr;
-	msg.msg_iovlen = 1;
-
-	if ( (n = recvmsg(fd, &msg, 0)) <= 0)
-		return n;
-
-	version(OSX) {
-		//if(msg.msg_accrightslen != int.sizeof)
-			//*recvfd = -1;
-	} else version(Android) {
-	} else {
-		if ( (cmptr = CMSG_FIRSTHDR(&msg)) != null &&
-				cmptr.cmsg_len == CMSG_LEN(int.sizeof)) {
-			if (cmptr.cmsg_level != SOL_SOCKET)
-				throw new Exception("control level != SOL_SOCKET");
-			if (cmptr.cmsg_type != SCM_RIGHTS)
-				throw new Exception("control type != SCM_RIGHTS");
-			*recvfd = *(cast(int *) CMSG_DATA(cmptr));
-		} else
-			*recvfd = -1;       /* descriptor was not passed */
-	}
-
-	return n;
-}
-/* end read_fd */
-
-
-/*
-	Event source stuff
-
-	The api is:
-
-	sendEvent(string url, string type, string data, int timeout = 60*10);
-
-	attachEventListener(string url, int fd, lastId)
-
-
-	It just sends to all attached listeners, and stores it until the timeout
-	for replaying via lastEventId.
-*/
-
 /*
 	Session process stuff
 
@@ -8538,18 +8472,646 @@ ssize_t read_fd(int fd, void *ptr, size_t nbytes, int *recvfd) {
 	switch to choose if you want to override.
 */
 
-struct DispatcherDefinition(alias dispatchHandler, DispatcherDetails = typeof(null)) {// if(is(typeof(dispatchHandler("str", Cgi.init, void) == bool))) { // bool delegate(string urlPrefix, Cgi cgi) dispatchHandler;
+DispatcherMetadata minimumMetadataFactory(DispatcherDetails)(string urlPrefix, bool rejectFurther, immutable(DispatcherDetails) dd) {
+	return new DispatcherMetadata(urlPrefix, rejectFurther);
+}
+
+struct DispatcherDefinition(alias dispatchHandler, DispatcherDetails = typeof(null), alias metadataFactoryArg = minimumMetadataFactory!DispatcherDetails) {// if(is(typeof(dispatchHandler("str", Cgi.init, void) == bool))) { // bool delegate(string urlPrefix, Cgi cgi) dispatchHandler;
+
 	alias handler = dispatchHandler;
+
 	string urlPrefix;
 	bool rejectFurther;
 	immutable(DispatcherDetails) details;
+
+	alias metadataFactory = metadataFactoryArg;
 }
+
+class DispatcherMetadata {
+	string urlPrefix;
+	bool rejectFurther;
+
+	this(string urlPrefix, bool rejectFurther) {
+		this.urlPrefix = urlPrefix;
+		this.rejectFurther = rejectFurther;
+	}
+
+	// FIXME: list runtime endpoints too prolly separately
+	string documentation() const { return null; }
+
+	immutable(ApiMethodMetadata[]) allEndpoints() const { return null; }
+	immutable(DispatcherMetadata[]) subresources() const { return null; }
+
+	private __gshared DispatcherMetadata[] allMeta_; // populated at startup by standalone shared static ctors
+	static immutable(DispatcherMetadata[]) allMeta() {
+		return cast(immutable) allMeta_;
+	}
+
+	void printInfo(string starting = null) const {
+		if(auto d = this.documentation)
+			writeln("Docs: ", d.strip);
+		foreach(endpoint; this.allEndpoints)
+			// FIXME: need the :id if it is a subresource but it goes above
+			writeln(endpoint.requestMethod, " ", starting, this.urlPrefix, endpoint.urlName, " (",endpoint.clientParameters,") => ", endpoint.returns);
+		foreach(subresource; this.subresources)
+			subresource.printInfo(starting ~ "/");
+	}
+
+	string toBrowserScriptBinding(bool includeTypes = false, bool isSubresource = false, string baseUrl = null) const { return null; }
+	string toDClientBinding(bool isSubresource = false, string baseUrl = null, string baseClassImport = null) const { return null; }
+
+	/++
+
+	+/
+	static string typescriptBindings() {
+		string s;
+		foreach(def; allTsDefinitions) {
+			s ~= def;
+		}
+
+		foreach(m; DispatcherMetadata.allMeta) {
+			s ~= m.toBrowserScriptBinding(true);
+		}
+
+		return s;
+	}
+
+	/// ditto
+	static string dClientBindings() {
+		string s;
+
+		foreach(m; DispatcherMetadata.allMeta) {
+			s ~= m.toDClientBinding();
+		}
+
+		foreach(def; allDDefinitions) {
+			s ~= def;
+		}
+
+		return s;
+	}
+
+	/// ditto
+	static string javascriptBindings() {
+		string s;
+
+		foreach(m; DispatcherMetadata.allMeta) {
+			s ~= m.toBrowserScriptBinding(false);
+		}
+
+		return s;
+	}
+}
+
+struct ApiMethodParameter {
+	string dName;
+	string name;
+	string typeName;
+	string delivery;
+	bool required;
+
+	string tsName;
+	string dClientName;
+}
+
+struct ApiMethodReturn {
+	bool hasDynamicFields;
+	string[] supportedContentTypes;
+
+	string typeName;
+
+	string tsName;
+	string dClientName;
+}
+
+interface ApiMethodMetadata {
+	Cgi.RequestMethod requestMethod() const;
+	string dName() const;
+	string urlName() const;
+	string displayName() const;
+
+	ApiMethodParameter[] clientParameters() const;
+	ApiMethodReturn returns() const;
+}
+
+private template EnsureSubresourceRegistration(Parent, string urlName, Sub) {
+	@(arsd.core.standalone) shared static this() @system {
+		ApiMetadataFor!(Parent).subresources_ ~= new ApiMetadataFor!Sub(urlName/*__traits(identifier, Sub)*/, false, true);
+	}
+
+	void EnsureSubresourceRegistration() {}
+}
+
+// FIXME: subobjects aren't included with the current callFromCgi hack
+private class ApiMethodMetadataFor(alias method) : ApiMethodMetadata {
+	Cgi.RequestMethod requestMethod() const {
+		auto thing = Cgi.RequestMethod.GET;
+		foreach(attr; __traits(getAttributes, method))
+			static if(is(typeof(attr) == Cgi.RequestMethod))
+				thing = attr;
+		return thing;
+	}
+	string dName() const { return __traits(identifier, method); }
+	string urlName() const {
+		string thing = urlify(dName());
+
+		foreach(attr; __traits(getAttributes, method))
+			static if(is(typeof(attr) == UrlName))
+				thing = attr.name;
+
+		return thing;
+	}
+	string displayName() const {
+		string thing = beautify(dName());
+
+		foreach(attr; __traits(getAttributes, method))
+			static if(is(typeof(attr) == DisplayName))
+				thing = attr.name;
+
+		return thing;
+	}
+
+	ApiMethodParameter[] clientParameters() const {
+		import std.traits;
+		ApiMethodParameter[] params;
+		static if(is(typeof(method) Params == __parameters)) {
+			alias defaults = ParameterDefaults!method;
+			foreach(idx, param; Params) {
+				ApiMethodParameter p;
+
+				p.dName = __traits(identifier, Params[idx .. idx + 1]);
+				p.typeName = param.stringof;
+				if(requestMethod == Cgi.RequestMethod.GET)
+					p.delivery = "query";
+				else
+					p.delivery = "body";
+				p.name = p.dName;
+				foreach(uda; __traits(getAttributes, Params[idx .. idx + 1])) {
+					static if(is(typeof(uda) == viaHeader)) {
+						p.delivery = "header";
+						p.name = uda.headerName;
+					}
+				}
+
+				p.required = is(defaults[idx] == void);
+
+				p.tsName = tsNameFor!param;
+				p.dClientName = dClientNameFor!param;
+
+				params ~= p;
+			}
+		}
+		return params;
+	}
+
+	ApiMethodReturn returns() const {
+		ApiMethodReturn ret;
+		static if(is(typeof(method) R == return)) {
+			ret.typeName = R.stringof;// __traits(identifier, R);
+			ret.tsName = tsNameFor!R;
+			ret.dClientName = dClientNameFor!R;
+			// FIXME: error returns too...
+		}
+		return ret;
+	}
+}
+
+__gshared string[] allTsDefinitions;
+__gshared string[] allDDefinitions;
+
+private template dClientNameFor(T) {
+	// FIXME: SysTime, DateTime, etc?
+	// FIXME: Nullable, MultipleResponses
+	import arsd.jsvar;
+	import arsd.dom;
+	static if(is(T == var))
+		enum dClientNameFor = "var";
+	else static if(is(T : Element) || is(T : Document))
+		enum dClientNameFor = "string";
+	else static if(is(T == string))
+		enum dClientNameFor = "string";
+	else static if(is(T == enum)) {
+		enum dClientNameFor = __traits(identifier, T);
+		@(arsd.core.standalone) shared static this() @system {
+			string definition = "enum ";
+			definition ~= __traits(identifier, T);
+			definition ~= " {\n";
+			foreach(memberName; __traits(allMembers, T)) {
+				definition ~= "\t" ~ memberName ~ " = \"" ~ memberName ~ "\",\n";
+			}
+			definition ~= "}\n";
+			allDDefinitions ~= definition;
+		}
+	}
+	else static if(is(T == MultipleResponses!Ts, Ts...)) {
+		string helper() {
+			string s = "MultipleResponses!(";
+			foreach(t; Ts) {
+				s ~= dClientNameFor!t;
+				s ~= ",";
+			}
+			s ~= ")";
+			return s;
+		}
+		enum dClientNameFor = helper();
+	}
+	else static if(is(T == struct)) {
+		enum dClientNameFor = __traits(identifier, T);
+		@(arsd.core.standalone) shared static this() @system {
+			string definition = "struct ";
+			definition ~= __traits(identifier, T);
+			definition ~= " {\n";
+			foreach(memberName; __traits(allMembers, T)) {
+				static if(is(typeof(__traits(getMember, T, memberName).offsetof)))
+					definition ~= "\t" ~ dClientNameFor!(typeof(__traits(getMember, T, memberName))) ~ " "~memberName~";\n";
+			}
+			definition ~= "}\n";
+			allDDefinitions ~= definition;
+		}
+	}
+	else static if(is(T == E[], E) || is(T == E[sz], E, size_t sz))
+		enum dClientNameFor = dClientNameFor!E ~ "[]";
+	else
+		enum dClientNameFor = T.stringof;
+
+}
+
+private template tsNameFor(T) {
+	// FIXME: SysTime, DateTime, etc?
+	// FIXME: Nullable, MultipleResponses
+	import arsd.jsvar;
+	import arsd.dom;
+	static if(is(T == var))
+		enum tsNameFor = "any";
+	else static if(is(T : Element) || is(T : Document))
+		enum tsNameFor = "string";
+	else static if(is(T == enum)) {
+		enum tsNameFor = __traits(identifier, T);
+		@(arsd.core.standalone) shared static this() @system {
+			string definition = "enum ";
+			definition ~= __traits(identifier, T);
+			definition ~= " {\n";
+			foreach(memberName; __traits(allMembers, T)) {
+				definition ~= "\t" ~ memberName ~ " = \"" ~ memberName ~ "\",\n";
+			}
+			definition ~= "}\n";
+			allTsDefinitions ~= definition;
+		}
+	} else static if(is(T : bool))
+		enum tsNameFor = "boolean";
+	else static if(is(T : double))
+		enum tsNameFor = "number";
+	else static if(is(T == string))
+		enum tsNameFor = "string";
+	else static if(is(T == MultipleResponses!Ts, Ts...)) {
+		string helper() {
+			string s;
+			foreach(t; Ts) {
+				if(s.length)
+					s ~= " | ";
+				s ~= tsNameFor!t;
+			}
+			return s;
+		}
+		enum tsNameFor = helper();
+	}
+	else static if(is(T == struct)) {
+		enum tsNameFor = __traits(identifier, T);
+		@(arsd.core.standalone) shared static this() @system {
+			string definition = "interface ";
+			definition ~= __traits(identifier, T);
+			definition ~= " {\n";
+			foreach(memberName; __traits(allMembers, T)) {
+				static if(is(typeof(__traits(getMember, T, memberName).offsetof)))
+					definition ~= "\t" ~ memberName ~ " : " ~ tsNameFor!(typeof(__traits(getMember, T, memberName))) ~ ",\n";
+			}
+			definition ~= "}\n";
+			allTsDefinitions ~= definition;
+		}
+	}
+	else static if(is(T == V[K], K, V))
+		enum tsNameFor = "object";
+	else static if(is(T == E[], E) || is(T == E[sz], E, size_t sz))
+		enum tsNameFor = tsNameFor!E ~ "[]";
+	else
+		enum tsNameFor = "any";
+}
+
+private class ApiMetadata : DispatcherMetadata {
+	bool isSubresource;
+	this(string urlPrefix, bool rejectFurther, bool isSubresource) {
+		this.isSubresource = isSubresource;
+		super(urlPrefix, rejectFurther);
+	}
+	abstract override immutable(ApiMetadata[]) subresources() const;
+	override string toDClientBinding(bool isSubresource = false, string baseUrl = "", string baseClassImport = null) const {
+		if(baseClassImport is null)
+			baseClassImport = "import arsd.http2 : ClientApiObject;\nimport arsd.jsvar : var;";
+		string ret;
+
+		ret ~= baseClassImport;
+		if(baseClassImport.length)
+			ret ~= "\n\n";
+
+		ret ~= "/++\n";
+		ret ~= this.documentation;
+		ret ~= "+/\n";
+
+		ret ~= "class ";
+		ret ~= dName();
+		ret ~= " : ClientApiObject {\n";
+
+		if(isSubresource) {
+			ret ~= q{
+	string _id;
+	this(string id, ClientApiObject parent) {
+		this._id = id;
+		this._parent = parent;
+		this();
+	}
+
+	private};
+		}
+
+		if(true) {
+			ret ~= "	this() {
+		this.baseUrl = `"~baseUrl~"`;
+		this.urlPrefix = `"~this.urlPrefix~"`;
+	}\n";
+		}
+
+		foreach(endpoint; this.allEndpoints) {
+			ret ~= "\n\tFutureHttpResponse!("~  endpoint.returns.dClientName ~ ") " ~ endpoint.dName ~ "(";
+			foreach(idx, param; endpoint.clientParameters) {
+				if(idx)
+					ret ~= ", ";
+				// if(!param.required) // FIXME
+				ret ~= param.dClientName;
+				ret ~= " ";
+				ret ~= param.dName;
+			}
+			ret ~= ")";
+			ret ~= " {\n";
+
+			import std.conv;
+			ret ~= "\t\treturn typeof(return)(this._doRequest(HttpVerb." ~ to!string(endpoint.requestMethod) ~ ", ";
+			if(isSubresource)
+				ret ~= "this._id ~ \"/" ~ endpoint.urlName ~ "\", ";
+			else
+				ret ~= "\"" ~ endpoint.urlName ~ "\", ";
+			// FIXME: i also want a prepackaged function to turn a json object into the url encoded thing too.
+			// FIXME: if it is a GET the body params should be sent as a url string
+/+
+                  url += "?";
+                  var sp = new URLSearchParams();
+                  for(var i in body) {
+                    if(Array.isArray(body[i])) {
+                      body[i].forEach(function(a) {
+                        sp.append(i, a)
+                      });
+                    } else {
+                      sp.append(i, body[i])
+                    }
+                  }
+                  url += sp.toString();
+
++/
+			string headerParams = "makeHeaderParams(";
+			string bodyParams = "makeBodyParams(";
+			foreach(idx, param; endpoint.clientParameters) {
+				if(param.delivery == "header") {
+					headerParams ~= "\"" ~ param.name ~ "\", " ~ param.dName ~ ", ";
+				} else {
+					bodyParams ~= "\"" ~ param.name ~ "\", " ~ param.dName ~ ", ";
+				}
+			}
+			headerParams ~= ")";
+			bodyParams ~= ")";
+
+			ret ~= headerParams;
+			ret ~= ", ";
+			ret ~= bodyParams; // would be nice if this could take a FormData too
+
+			ret ~= "));\n";
+			ret ~= "\t}\n";
+		}
+
+		// each subresource has a constructor here that returns a helper object of the appropriate type
+		foreach(subresource; this.subresources) {
+			ret ~= "\n";
+			ret ~= "\t" ~ " " ~ subresource.dName ~ " " ~ subresource.urlPrefix ~ "(string id) {\n";
+			// of this is a subresource, pass our parent. if we are not, pass ourselves. the "parent" is always the top-level entry point
+			ret ~= "\t\treturn new " ~ subresource.dName ~ "(id, " ~ (isSubresource ? "this._parent" : "this") ~ ");\n";
+			ret ~= "\t}\n";
+
+		}
+		/+
+			writeln(endpoint.requestMethod, " ", starting, this.urlPrefix, endpoint.urlName, " (",endpoint.clientParameters,") => ", endpoint.returns);
+		foreach(subresource; this.subresources)
+			subresource.printInfo(starting ~ "/");
+		+/
+
+		ret ~= "}\n\n";
+
+		foreach(subresource; this.subresources) {
+			ret ~= subresource.toDClientBinding(true, baseUrl ~ this.urlPrefix, "");
+		}
+
+
+		return ret;
+	}
+	override string toBrowserScriptBinding(bool includeTypes = false, bool isSubresource = false, string baseUrl = "") const {
+		string ret;
+		ret ~= "/**\n";
+		ret ~= this.documentation;
+		ret ~= "*/\n";
+
+		ret ~= "class ";
+		ret ~= dName();
+		ret ~= " {\n";
+
+		if(isSubresource) {
+			ret ~= "\t_parent";
+			if(includeTypes)
+				ret ~= " : any";
+			ret ~= ";\n";
+			ret ~= "\t_id";
+			if(includeTypes)
+				ret ~= " : string";
+			ret ~= ";\n";
+			ret ~= "\tconstructor(id";
+			if(includeTypes)
+				ret ~= " : string";
+			ret ~= ", parent";
+			if(includeTypes)
+				ret ~= " : object";
+			ret ~= ") {\n";
+			ret ~= "\t\tthis._id = id;\n";
+			ret ~= "\t\tthis._parent = parent;\n";
+			ret ~= "\t}\n";
+		} else {
+			ret ~= "\tasync doRequest(method";
+			if(includeTypes)
+				ret ~= " : string";
+			ret ~= ", url";
+			if(includeTypes)
+				ret ~= " : string";
+			ret ~= ", headers";
+			if(includeTypes)
+				ret ~= " : HeadersInit";
+			ret ~= ", body";
+			if(includeTypes)
+				ret ~= " : object) : Promise<any>";
+			else
+				ret ~= ")";
+			ret ~= " {\n";
+			ret ~= "\t\t";
+			if(includeTypes)
+				ret ~= "(headers as any)";
+			else
+				ret ~= "headers";
+			ret ~= "[\"Content-Type\"] = \"application/json\";\n";
+			ret ~= "\t\tlet response = await fetch(url, { headers: headers, method: method, body: method == \"GET\" ? undefined : JSON.stringify(body) });\n";
+			ret ~= "\t\treturn await response.json();\n";
+			ret ~= "\t}\n";
+		}
+
+		foreach(endpoint; this.allEndpoints) {
+			ret ~= "\n\tasync " ~ endpoint.dName ~ "(";
+			foreach(idx, param; endpoint.clientParameters) {
+				if(idx)
+					ret ~= ", ";
+				ret ~= param.dName;
+				if(includeTypes) {
+					if(!param.required)
+						ret ~= "?";
+					ret ~= " : ";
+					ret ~= param.tsName;
+				}
+			}
+			ret ~= ")";
+			if(includeTypes) {
+				ret ~= " : Promise<";
+				ret ~= endpoint.returns.tsName;
+				ret ~= ">";
+			}
+			ret ~= " {\n";
+
+			if(isSubresource)
+				ret ~= "\t\treturn this._parent.doRequest(";
+			else
+				ret ~= "\t\treturn this.doRequest(";
+			import std.conv;
+			ret ~= "\"" ~ to!string(endpoint.requestMethod) ~ "\", ";
+			if(isSubresource)
+				ret ~= "\"" ~ baseUrl ~ this.urlPrefix ~ "/\" + this._id + \"/" ~ endpoint.urlName ~ "\", ";
+			else
+				ret ~= "\"" ~ baseUrl ~ this.urlPrefix ~ endpoint.urlName ~ "\", ";
+			string headerParams = "{";
+			string bodyParams = "{";
+			foreach(idx, param; endpoint.clientParameters) {
+				if(param.delivery == "header") {
+					if(headerParams.length > 1)
+						headerParams ~= ", ";
+					headerParams ~= "\"" ~ param.name ~ "\": " ~ param.dName;
+				} else {
+					if(bodyParams.length > 1)
+						bodyParams ~= ", ";
+					bodyParams ~= "\"" ~ param.name ~ "\": " ~ param.dName;
+				}
+			}
+			headerParams ~= "}";
+			bodyParams ~= "}";
+
+			ret ~= headerParams;
+			ret ~= ", ";
+			ret ~= bodyParams; // would be nice if this could take a FormData too
+
+			ret ~= ")";
+			if(includeTypes)
+				ret ~= " as Promise<" ~ endpoint.returns.tsName ~ ">";
+			ret ~= ";\n";
+
+			ret ~= "\t}\n";
+		}
+
+		// each subresource has a constructor here that returns a helper object of the appropriate type
+		foreach(subresource; this.subresources) {
+			ret ~= "\n";
+			ret ~= "\t" ~ subresource.urlPrefix ~ "(id";
+			if(includeTypes)
+				ret ~= " : string";
+			ret ~= ")";
+			if(includeTypes)
+				ret ~= " : " ~ subresource.dName;
+			ret ~= " {\n";
+			// of this is a subresource, pass our parent. if we are not, pass ourselves. the "parent" is always the top-level entry point
+			ret ~= "\t\treturn new " ~ subresource.dName ~ "(id, " ~ (isSubresource ? "this._parent" : "this") ~ ");\n";
+			ret ~= "\t}\n";
+
+		}
+		/+
+			writeln(endpoint.requestMethod, " ", starting, this.urlPrefix, endpoint.urlName, " (",endpoint.clientParameters,") => ", endpoint.returns);
+		foreach(subresource; this.subresources)
+			subresource.printInfo(starting ~ "/");
+		+/
+
+		ret ~= "\n}";
+
+		foreach(subresource; this.subresources) {
+			ret ~= "\n\n";
+			ret ~= subresource.toBrowserScriptBinding(includeTypes, true, baseUrl ~ this.urlPrefix);
+		}
+
+
+		return ret;
+	}
+
+	abstract string dName() const;
+
+}
+
+private class ApiMetadataFor(T) : ApiMetadata {
+	this(string urlPrefix, bool rejectFurther, bool isSubresource) {
+		super(urlPrefix, rejectFurther, isSubresource);
+	}
+
+	override string dName() const {
+		return __traits(identifier, T);
+	}
+
+	override immutable(ApiMethodMetadata[]) allEndpoints() const {
+		return callableMethods();
+	}
+
+	version(D_OpenD)
+	override string documentation() const {
+		return __traits(docComment, T);
+	}
+
+	private __gshared ApiMetadata[] subresources_;
+	override immutable(ApiMetadata[]) subresources() const {
+		return cast(immutable) subresources_;
+	}
+
+
+	private __gshared ApiMethodMetadata[] callableMethods_; // populated at startup by standalone shared static ctors
+
+	static immutable(ApiMethodMetadata[]) callableMethods() {
+		return cast(immutable) callableMethods_;
+	}
+}
+
+private DispatcherMetadata apiMetadataFactory(T)(string urlPrefix, bool rejectFurther, immutable(typeof(null)) dd) {
+	return new ApiMetadataFor!T(urlPrefix, rejectFurther, false);
+}
+
 
 private string urlify(string name) pure {
-	return beautify(name, '-', true);
+	return beautify(name, '-', true, false);
 }
 
-private string beautify(string name, char space = ' ', bool allLowerCase = false) pure {
+private string beautify(string name, char space = ' ', bool allLowerCase = false, bool changeUnderscores = true) pure {
 	if(name == "id")
 		return allLowerCase ? name : "ID";
 
@@ -8579,6 +9141,8 @@ private string beautify(string name, char space = ' ', bool allLowerCase = false
 			if(bufferIndex == buffer.length) return name; // out of space, just give up, not that important
 			shouldSpace = false;
 		}
+		if(changeUnderscores && ch == '_')
+			continue;
 		if(shouldCap) {
 			if(ch >= 'a' && ch <= 'z')
 				ch -= 32;
@@ -8634,13 +9198,65 @@ class MissingArgumentException : Exception {
 	}
 }
 
+
+
+/++
+	Base class that, when caught by the automatic wrappers, will create a specific http code and some headers.
+
+	You should use a subclass that overrides [httpCode] and possibly [httpHeaders]. If this is inadequate, you
+	can override [applyToCgi] instead for maximum flexibility. The default is just http 500: Internal Server Error.
+
+	If you throw one of these after already outputting a response, you won't get the results you want. If you are going
+	to throw one of these, make sure it is before you write any kind of response.
+
+	History:
+		Added July 8, 2026 (dub v13.0).
+	See_Also:
+		[ResourceNotFoundException]
++/
+@CheckHttpCode
+class HttpCodeException : Exception {
+	/// Forwards to the base `Exception` constructor.
+	this(string msg, string file = __FILE__, size_t line = __LINE__, Throwable next = null) {
+		super(msg, file, line, next);
+	}
+
+	/++
+		Called by automatic error presenter to show this error to a particular client.
+	+/
+	protected void applyToCgi(Cgi cgi) {
+		if(cgi.outputtedResponseData)
+			return;
+		cgi.setResponseStatus(getHttpCodeText(httpCode));
+	}
+	/++
+		Should return an integer constant indicating the http code this exception represents.
+		Make sure it is one of the standard codes supported by [getHttpCodeText].
+	+/
+	int httpCode() { return 500; }
+}
+
+/++
+	Throwing this will abort the request with a "403 Forbidden" error to the client.
+
+	History:
+		Added December 10, 2026.
++/
+class ForbiddenException : HttpCodeException {
+	this(string file = __FILE__, size_t line = __LINE__, Throwable next = null) {
+		super("Forbidden", file, line, next);
+	}
+
+	override int httpCode() { return 403; }
+}
+
 /++
 	You can throw this from an api handler to indicate a 404 response. This is done by the presentExceptionAsHtml function in the presenter.
 
 	History:
-		Added December 15, 2021 (dub v10.5)
+		Added December 15, 2021 (dub v10.5). Changed to child of [HttpCodeException] on July 8, 2026 (dub v13.0).
 +/
-class ResourceNotFoundException : Exception {
+class ResourceNotFoundException : HttpCodeException {
 	string resourceType;
 	string resourceId;
 
@@ -8651,6 +9267,37 @@ class ResourceNotFoundException : Exception {
 		super("Resource not found: " ~ resourceType ~ " " ~ resourceId, file, line, next);
 	}
 
+	override int httpCode() { return 404; }
+}
+
+/++
+	History:
+		Added October 9, 2026
++/
+class UnsupportedContentTypeException : HttpCodeException {
+	string got;
+	string wanted;
+	this(string got, string wanted, string file = __FILE__, size_t line = __LINE__, Throwable next = null) {
+		this.got = got;
+		this.wanted = wanted;
+
+		super("Unsupported content type: " ~ got ~ ", we need " ~ wanted, file, line, next);
+	}
+
+	override int httpCode() { return 415; }
+
+	override void applyToCgi(Cgi cgi) {
+		super.applyToCgi(cgi);
+		if(wanted.length)
+			cgi.header("Accept-Post: " ~ wanted);
+	}
+}
+
+private struct CheckHttpCode {
+	template opChildOfUDAOn(alias symbol) {
+		static if(is(typeof(symbol.__ctor) Params == __parameters))
+			static assert(getHttpCodeText((new symbol(Params.init)).httpCode()));
+	}
 }
 
 /++
@@ -8670,178 +9317,39 @@ class ResourceNotFoundException : Exception {
 +/
 struct ifCalledFromWeb(alias func) {}
 
-// it only looks at query params for GET requests, the rest must be in the body for a function argument.
-auto callFromCgi(alias method, T)(T dg, Cgi cgi) {
+/++
+	Some specific arguments are passed by something other than the normal argument
 
-	// FIXME: any array of structs should also be settable or gettable from csv as well.
+	History:
+		Added October 9, 2026
++/
+struct viaHeader {
+	this(string headerName) {
+		this.headerName = headerName.toLower;
+	}
+	string headerName;
+}
 
-	// FIXME: think more about checkboxes and bools.
+/// ditto
+enum viaBody;
 
+private static bool setVariable(T)(string name, string paramName, T* what, string value) {
+	import arsd.jsvar;
 	import std.traits;
 
-	Parameters!method params;
-	alias idents = ParameterIdentifierTuple!method;
-	alias defaults = ParameterDefaults!method;
-
-	const(string)[] names;
-	const(string)[] values;
-
-	// first, check for missing arguments and initialize to defaults if necessary
-
-	static if(is(typeof(method) P == __parameters))
-	foreach(idx, param; P) {{
-		// see: mustNotBeSetFromWebParams
-		static if(is(param : Cgi)) {
-			static assert(!is(param == immutable));
-			cast() params[idx] = cgi;
-		} else static if(is(param == Session!D, D)) {
-			static assert(!is(param == immutable));
-			cast() params[idx] = cgi.getSessionObject!D();
+	static if(is(T == var)) {
+		*what = var.fromJson(value);
+		return true;
+	} else static if(is(T == struct)) {
+		if(name == paramName) {
+			*what = T.init;
+			return true;
 		} else {
-			bool populated;
-			foreach(uda; __traits(getAttributes, P[idx .. idx + 1])) {
-				static if(is(uda == ifCalledFromWeb!func, alias func)) {
-					static if(is(typeof(func(cgi))))
-						params[idx] = func(cgi);
-					else
-						params[idx] = func();
+			// could be a child. gonna allow either obj.field OR obj[field]
 
-					populated = true;
-				}
-			}
+			string afterName;
 
-			if(!populated) {
-				static if(__traits(compiles, { params[idx] = param.getAutomaticallyForCgi(cgi); } )) {
-					params[idx] = param.getAutomaticallyForCgi(cgi);
-					populated = true;
-				}
-			}
-
-			if(!populated) {
-				auto ident = idents[idx];
-				if(cgi.requestMethod == Cgi.RequestMethod.GET) {
-					if(ident !in cgi.get) {
-						static if(is(defaults[idx] == void)) {
-							static if(is(param == bool))
-								params[idx] = false;
-							else
-								throw new MissingArgumentException(__traits(identifier, method), ident, param.stringof);
-						} else
-							params[idx] = defaults[idx];
-					}
-				} else {
-					if(ident !in cgi.post) {
-						static if(is(defaults[idx] == void)) {
-							static if(is(param == bool))
-								params[idx] = false;
-							else
-								throw new MissingArgumentException(__traits(identifier, method), ident, param.stringof);
-						} else
-							params[idx] = defaults[idx];
-					}
-				}
-			}
-		}
-	}}
-
-	// second, parse the arguments in order to build up arrays, etc.
-
-	static bool setVariable(T)(string name, string paramName, T* what, string value) {
-		static if(is(T == struct)) {
-			if(name == paramName) {
-				*what = T.init;
-				return true;
-			} else {
-				// could be a child. gonna allow either obj.field OR obj[field]
-
-				string afterName;
-
-				if(name[paramName.length] == '[') {
-					int count = 1;
-					auto idx = paramName.length + 1;
-					while(idx < name.length && count > 0) {
-						if(name[idx] == '[')
-							count++;
-						else if(name[idx] == ']') {
-							count--;
-							if(count == 0) break;
-						}
-						idx++;
-					}
-
-					if(idx == name.length)
-						return false; // malformed
-
-					auto insideBrackets = name[paramName.length + 1 .. idx];
-					afterName = name[idx + 1 .. $];
-
-					name = name[0 .. paramName.length];
-
-					paramName = insideBrackets;
-
-				} else if(name[paramName.length] == '.') {
-					paramName = name[paramName.length + 1 .. $];
-					name = paramName;
-					int p = 0;
-					foreach(ch; paramName) {
-						if(ch == '.' || ch == '[')
-							break;
-						p++;
-					}
-
-					afterName = paramName[p .. $];
-					paramName = paramName[0 .. p];
-				} else {
-					return false;
-				}
-
-				if(paramName.length)
-				// set the child member
-				switch(paramName) {
-					foreach(idx, memberName; __traits(allMembers, T))
-					static if(__traits(compiles, __traits(getMember, T, memberName).offsetof)) {
-						// data member!
-						case memberName:
-							return setVariable(name ~ afterName, paramName, &(__traits(getMember, *what, memberName)), value);
-					}
-					default:
-						// ok, not a member
-				}
-			}
-
-			return false;
-		} else static if(is(T == enum)) {
-			*what = to!T(value);
-			return true;
-		} else static if(isSomeString!T || isIntegral!T || isFloatingPoint!T) {
-			*what = to!T(value);
-			return true;
-		} else static if(is(T == bool)) {
-			*what = value == "1" || value == "yes" || value == "t" || value == "true" || value == "on";
-			return true;
-		} else static if(is(T == K[], K)) {
-			K tmp;
-			if(name == paramName) {
-				// direct - set and append
-				if(setVariable(name, paramName, &tmp, value)) {
-					(*what) ~= tmp;
-					return true;
-				} else {
-					return false;
-				}
-			} else {
-				// child, append to last element
-				// FIXME: what about range violations???
-				auto ptr = &(*what)[(*what).length - 1];
-				return setVariable(name, paramName, ptr, value);
-
-			}
-		} else static if(is(T == V[K], K, V)) {
-			// assoc array, name[key] is valid
-			if(name == paramName) {
-				// no action necessary
-				return true;
-			} else if(name[paramName.length] == '[') {
+			if(name[paramName.length] == '[') {
 				int count = 1;
 				auto idx = paramName.length + 1;
 				while(idx < name.length && count > 0) {
@@ -8853,33 +9361,146 @@ auto callFromCgi(alias method, T)(T dg, Cgi cgi) {
 					}
 					idx++;
 				}
+
 				if(idx == name.length)
 					return false; // malformed
 
 				auto insideBrackets = name[paramName.length + 1 .. idx];
-				auto afterName = name[idx + 1 .. $];
-
-				auto k = to!K(insideBrackets);
-				V v;
-				if(auto ptr = k in *what)
-					v = *ptr;
+				afterName = name[idx + 1 .. $];
 
 				name = name[0 .. paramName.length];
-				//writeln(name, afterName, " ", paramName);
 
-				auto ret = setVariable(name ~ afterName, paramName, &v, value);
-				if(ret) {
-					(*what)[k] = v;
-					return true;
+				paramName = insideBrackets;
+
+			} else if(name[paramName.length] == '.') {
+				paramName = name[paramName.length + 1 .. $];
+				name = paramName;
+				int p = 0;
+				foreach(ch; paramName) {
+					if(ch == '.' || ch == '[')
+						break;
+					p++;
 				}
+
+				afterName = paramName[p .. $];
+				paramName = paramName[0 .. p];
+			} else {
+				return false;
 			}
 
-			return false;
-		} else {
-			static assert(0, "unsupported type for cgi call " ~ T.stringof);
+			if(paramName.length)
+			// set the child member
+			switch(paramName) {
+				foreach(idx, memberName; __traits(allMembers, T))
+				static if(__traits(compiles, __traits(getMember, T, memberName).offsetof)) {
+					// data member!
+					case memberName:
+						return setVariable(name ~ afterName, paramName, &(__traits(getMember, *what, memberName)), value);
+				}
+				default:
+					// ok, not a member
+			}
 		}
 
-		//return false;
+		return false;
+	} else static if(is(T == enum)) {
+		*what = to!T(value);
+		return true;
+	} else static if(isSomeString!T || isIntegral!T || isFloatingPoint!T) {
+		*what = to!T(value);
+		return true;
+	} else static if(is(T == bool)) {
+		*what = value == "1" || value == "yes" || value == "t" || value == "true" || value == "on";
+		return true;
+	} else static if(is(T == K[], K)) {
+		K tmp;
+		if(name == paramName) {
+			// direct - set and append
+			if(setVariable(name, paramName, &tmp, value)) {
+				(*what) ~= tmp;
+				return true;
+			} else {
+				return false;
+			}
+		} else {
+			// child, append to last element
+			// FIXME: what about range violations???
+			auto ptr = &(*what)[(*what).length - 1];
+			return setVariable(name, paramName, ptr, value);
+
+		}
+	} else static if(is(T == V[K], K, V)) {
+		// assoc array, name[key] is valid
+		if(name == paramName) {
+			// no action necessary
+			return true;
+		} else if(name[paramName.length] == '[') {
+			int count = 1;
+			auto idx = paramName.length + 1;
+			while(idx < name.length && count > 0) {
+				if(name[idx] == '[')
+					count++;
+				else if(name[idx] == ']') {
+					count--;
+					if(count == 0) break;
+				}
+				idx++;
+			}
+			if(idx == name.length)
+				return false; // malformed
+
+			auto insideBrackets = name[paramName.length + 1 .. idx];
+			auto afterName = name[idx + 1 .. $];
+
+			auto k = to!K(insideBrackets);
+			V v;
+			if(auto ptr = k in *what)
+				v = *ptr;
+
+			name = name[0 .. paramName.length];
+			//writeln(name, afterName, " ", paramName);
+
+			auto ret = setVariable(name ~ afterName, paramName, &v, value);
+			if(ret) {
+				(*what)[k] = v;
+				return true;
+			}
+		}
+
+		return false;
+	} else {
+		static assert(0, "unsupported type for cgi call " ~ T.stringof);
+	}
+
+	//return false;
+}
+
+
+// it only looks at query params for GET requests, the rest must be in the body for a function argument.
+template callFromCgi(alias method, T) {
+	@(arsd.core.standalone) shared static this() @system {
+		ApiMetadataFor!(__traits(parent, method)).callableMethods_ ~= new ApiMethodMetadataFor!method;
+	}
+
+auto callFromCgi(T dg, Cgi cgi) {
+
+	// FIXME: any array of structs should also be settable or gettable from csv as well.
+
+	// FIXME: think more about checkboxes and bools.
+
+	import std.traits;
+	import arsd.jsvar;
+
+	Parameters!method params;
+	alias idents = ParameterIdentifierTuple!method;
+	alias defaults = ParameterDefaults!method;
+
+	bool usesPostVariables = cgi.requestContentType == "application/x-www-form-urlencoded" || cgi.requestContentType.startsWith("multipart/form-data");
+	bool usesJsonBody = cgi.requestContentType == "application/json";
+
+	var jsonBody;
+	if(usesJsonBody) {
+		jsonBody = var.fromJson(cgi.postBody);
 	}
 
 	void setArgument(string name, string value) {
@@ -8914,16 +9535,141 @@ auto callFromCgi(alias method, T)(T dg, Cgi cgi) {
 		}
 	}
 
-	if(cgi.requestMethod == Cgi.RequestMethod.GET) {
-		names = cgi.allGetNamesInOrder;
-		values = cgi.allGetValuesInOrder;
-	} else {
-		names = cgi.allPostNamesInOrder;
-		values = cgi.allPostValuesInOrder;
-	}
+	// first, check for missing arguments and initialize to defaults if necessary
 
-	foreach(idx, name; names) {
-		setArgument(name, values[idx]);
+	static if(is(typeof(method) P == __parameters))
+	foreach(idx, param; P) {{
+		// see: mustNotBeSetFromWebParams
+		static if(is(param : Cgi)) {
+			static assert(!is(param == immutable));
+			cast() params[idx] = cgi;
+		} else static if(is(param == Session!D, D)) {
+			static assert(!is(param == immutable));
+			cast() params[idx] = cgi.getSessionObject!D();
+		} else {
+			bool populated;
+			foreach(uda; __traits(getAttributes, P[idx .. idx + 1])) {
+				static if(is(uda == ifCalledFromWeb!func, alias func)) {
+					static if(is(typeof(func(cgi))))
+						params[idx] = func(cgi);
+					else
+						params[idx] = func();
+
+					populated = true;
+				} else static if(is(typeof(uda) == viaHeader)) {
+					if(auto ptr = uda.headerName in cgi.requestHeaders) {
+						params[idx] = to!(param)(*ptr);
+					} else {
+						static if(is(defaults[idx] == void)) {
+							throw new MissingArgumentException(__traits(identifier, method), idents[idx], param.stringof);
+						} else {
+							params[idx] = defaults[idx];
+						}
+					}
+					populated = true;
+				} else static if(is(uda == viaBody)) {
+					params[idx] == cgi.postBody;
+					populated = true;
+
+					if(usesPostVariables) {
+						static if(is(param == string)) {
+							params[idx] = cgi.postBody;
+						} else static if(is(param == var)) {
+							throw new UnsupportedContentTypeException(cgi.requestContentType, "application/json");
+						} else static if(is(param == struct)) {
+							void setArgumentStruct(string name, string value) {
+								int p;
+								foreach(ch; name) {
+									if(ch == '.' || ch == '[')
+										break;
+									p++;
+								}
+
+								auto paramName = name[0 .. p];
+
+								sw: switch(paramName) {
+									foreach(idxName, memberName; __traits(allMembers, param)) {
+										static if(is(typeof(&__traits(getMember, params[idx], memberName))))
+										case memberName:
+											setVariable(name, paramName, &__traits(getMember, params[idx], memberName), value);
+										break sw;
+									}
+									default:
+										// ignore; not relevant argument
+								}
+							}
+
+							const(string)[] names = cgi.allGetNamesInOrder;
+							const(string)[] values = cgi.allGetValuesInOrder;
+
+							foreach(idx, name; names) {
+								setArgumentStruct(name, values[idx]);
+							}
+						} else static assert(0, "unsupported type for viaBody " ~ param.stringof);
+					} else if(usesJsonBody) {
+						// FIXME: do we want to use a strict mode here?
+						params[idx] = jsonBody.get!param;
+					}
+				}
+			}
+
+			if(!populated) {
+				static if(__traits(compiles, { params[idx] = param.getAutomaticallyForCgi(cgi); } )) {
+					params[idx] = param.getAutomaticallyForCgi(cgi);
+					populated = true;
+				}
+			}
+
+			if(!populated) {
+				auto ident = idents[idx];
+				if(cgi.requestMethod == Cgi.RequestMethod.GET) {
+					if(ident !in cgi.get) {
+						static if(is(defaults[idx] == void)) {
+							static if(is(param == bool))
+								params[idx] = false;
+							else
+								throw new MissingArgumentException(__traits(identifier, method), ident, param.stringof);
+						} else
+							params[idx] = defaults[idx];
+					}
+				} else if(usesPostVariables) {
+					if(ident !in cgi.post) {
+						static if(is(defaults[idx] == void)) {
+							static if(is(param == bool))
+								params[idx] = false;
+							else
+								throw new MissingArgumentException(__traits(identifier, method), ident, param.stringof);
+						} else
+							params[idx] = defaults[idx];
+					}
+				}
+			}
+		}
+	}}
+
+	// second, parse the arguments in order to build up arrays, etc.
+
+	if(cgi.requestMethod == Cgi.RequestMethod.GET) {
+		const(string)[] names = cgi.allGetNamesInOrder;
+		const(string)[] values = cgi.allGetValuesInOrder;
+
+		foreach(idx, name; names) {
+			setArgument(name, values[idx]);
+		}
+	} else if(usesPostVariables) {
+		const(string)[] names = cgi.allPostNamesInOrder;
+		const(string)[] values = cgi.allPostValuesInOrder;
+
+		foreach(idx, name; names) {
+			setArgument(name, values[idx]);
+		}
+	} else if(usesJsonBody) {
+		static if(is(typeof(method) P == __parameters))
+		foreach(idx, param; P) {
+			static if(!mustNotBeSetFromWebParams!(P[idx], __traits(getAttributes, P[idx .. idx + 1]))) {
+				params[idx] = jsonBody[idents[idx]].get!param;
+			}
+		}
 	}
 
 	static if(is(ReturnType!method == void)) {
@@ -8938,6 +9684,7 @@ auto callFromCgi(alias method, T)(T dg, Cgi cgi) {
 	// also may need to wrap in envelope format: none, html, or json.
 	return ret;
 }
+}
 
 private bool mustNotBeSetFromWebParams(T, attrs...)() {
 	static if(is(T : const(Cgi))) {
@@ -8949,6 +9696,10 @@ private bool mustNotBeSetFromWebParams(T, attrs...)() {
 	} else {
 		foreach(uda; attrs)
 			static if(is(uda == ifCalledFromWeb!func, alias func))
+				return true;
+			else static if(is(typeof(uda) == viaHeader))
+				return true;
+			else static if(is(uda == viaBody))
 				return true;
 		return false;
 	}
@@ -9130,20 +9881,358 @@ class WebPresenter(CRTP) {
 	/// If you override a plain method, use `override`. If a template, use `@Override`.
 	enum Override;
 
-	string script() {
-		return `
-		`;
+	/++
+		Provides a hook to override the format for a response. Should be "json" or "html" usually.
+
+		History:
+			Added October 3, 2026
+	+/
+	string desiredFormat(Cgi cgi, string defaultFormat) {
+		if(defaultFormat.length == 0) {
+			// the accept header gives the requested formats in an order of prference
+			if(auto ptr = "accept" in cgi.requestHeaders) {
+				string accept = *ptr;
+				auto htmlIdx = accept.indexOf("text/html");
+				if(htmlIdx == -1)
+					htmlIdx = accept.length;
+				auto jsonIdx = accept.indexOf("application/json");
+				if(jsonIdx == -1)
+					jsonIdx = accept.length;
+				if(htmlIdx < jsonIdx)
+					defaultFormat = "html";
+				else if(jsonIdx < htmlIdx || accept == "*/*")
+					defaultFormat = "json";
+			}
+
+			// if not, we'll guess based on some assumptions
+			if(defaultFormat.length == 0) {
+				// json is easier to read on terminal
+				if(cgi.isCalledWithCommandLineArguments)
+					defaultFormat = "json";
+				else if(cgi.userAgent.startsWith("curl/"))
+					defaultFormat = "json";
+				// and assume if we got sent json, they'd prefer json back
+				else if(cgi.requestContentType == "application/json")
+					defaultFormat = "json";
+				// otherwise figure we in the browser
+				else
+					defaultFormat = "html";
+			}
+		}
+
+		// then let the user override it on the command line
+		return cgi.request("__format", defaultFormat);
 	}
 
-	string style() {
-		return `
+	private CustomElementExpander ceeCache;
+	final CustomElementExpander getCustomElementExpander() {
+		if(ceeCache is null) {
+			ceeCache = customElementExpanderFactory();
+			this.populateCustomElements(ceeCache);
+		}
+		return ceeCache;
+	}
+
+	/++
+		HTML output can include custom elements to be expanded on the server. Learn more at [arsd.dom.CustomElementExpander].
+
+		You should mostly override `populateCustomElements` rather than the factory, and call `super.populateCustomElements(cee)` to include the default custom elements, which cgi.d's default output may depend on.
+
+		History:
+			Added October 3, 2026
+	+/
+	CustomElementExpander customElementExpanderFactory() {
+		return new CustomElementExpander();
+	}
+
+	/// ditto
+	void populateCustomElements(CustomElementExpander cee) {
+
+	cee.registerCustomElement(new RuntimeCustomElement(Html(`
+	<Arsd-Custom-Element tagName="Arsd-Checkbox">
+		<template>
+			<div>
+				<input type="checkbox" name="{name}" value="{value}" checked="{checked}" id="{thisId}" />
+				<label for="{thisId}"><Arsd-Template-Children /></label>
+			</div>
+		</template>
+		<style>
+			& label {
+				user-select: none;
+			}
+		</style>
+	</Arsd-Custom-Element>
+	`)));
+
+	cee.registerCustomElement(new RuntimeCustomElement(Html(`
+	<Arsd-Custom-Element tagName="Arsd-Radioset">
+		<template>
+			<Arsd-Template-Transform selector="option">
+			<div>
+				<input type="radio" name="{name}" value="{value}" id="{thisId}" checked="{selected}" />
+				<label for="{thisId}"><Arsd-Template-Children /></label>
+			</div>
+			</Arsd-Template-Transform>
+		</template>
+		<style>
+			& label {
+				user-select: none;
+			}
+		</style>
+	</Arsd-Custom-Element>
+	`)));
+
+
+	cee.registerCustomElement(new RuntimeCustomElement(Html(`
+	<Arsd-Custom-Element tagName="Arsd-Checkbox-Multiselect">
+		<template>
+			<ul>
+			<Arsd-Template-Transform selector="option">
+				<li><Arsd-Checkbox name="{name}" value="{value}" checked="{selected}"><Arsd-Template-Children /></Arsd-Checkbox></li>
+			</Arsd-Template-Transform>
+			</ul>
+		</template>
+		<style>
+			& > ul {
+				margin: 0px;
+				padding: 0px;
+				list-style-type: none;
+				& > li {
+					padding-left: 0.25em;
+					border-left: solid transparent 2px;
+					&:has(:checked) {
+						border-left-color: var(--selected-color, blue);
+					}
+				}
+			}
+		</style>
+		<script>
+		connectedCallback() {
+			super.connectedCallback();
+
+			var selectedCount = 0;
+			var showingCount = 0;
+			var totalCount = this.querySelectorAll("li").length;
+
+			function updateStatusDisplay() {
+				if(!this.statusDisplay)
+					return;
+
+				if(selectedCount === null)
+					selectedCount = this.querySelectorAll(":checked").length;
+
+				this.statusDisplay.textContent = selectedCount + " selected; " + showingCount + "/" + totalCount + " showing";
+			}
+
+			function doSearch(ele) {
+				var finding = ele.value;
+				var search = new RegExp(finding, "i");
+				var list = ele.nextElementSibling.nextElementSibling;
+				var all = list.querySelectorAll("li");
+
+				selectedCount = 0;
+				showingCount = 0;
+				totalCount = all.length;
+				for(var i = 0; i < all.length; i++) {
+					var item = all[i];
+					if(finding == "") {
+						showingCount += 1;
+						item.style.display = "";
+					} else {
+						if(item.textContent.match(search)) {
+							item.style.display = "";
+							showingCount += 1;
+						} else {
+							item.style.display = "none";
+						}
+					}
+
+					if(item.querySelector(":checked"))
+						selectedCount += 1;
+				}
+
+				updateStatusDisplay.call(this);
+
+				// FIXME: update the status on checkbox change too
+				// FIXME: make it so you can click the selected things to show just them
+			}
+
+			function refocusSearch(event) {
+				var e = event.target;
+				var div = e.closest("Arsd-Checkbox-Multiselect");
+				if(!div)
+					return;
+				var search = div.querySelector("input[type=search]");
+				if(search) {
+					search.focus();
+					search.setSelectionRange(0, -1);
+				}
+			}
+
+
+			// 5 selected, 40/44 showing
+			this.search = document.createElement("input");
+			this.search.setAttribute("type", "search");
+			this.search.setAttribute("placeholder", "search...");
+			this.search.addEventListener("input", (event) => doSearch.call(this, event.target));
+			this.insertBefore(this.search, this.firstChild);
+
+			this.statusDisplay = document.createElement("div");
+			this.search.after(this.statusDisplay);
+			doSearch.call(this, this.search);
+
+			this.addEventListener("click", (event) => refocusSearch(event));
+			this.addEventListener("change", () => {
+				selectedCount = null;
+				updateStatusDisplay.call(this);
+			});
+		}
+		disconnectedCallback() {
+			// FIXME remove refocusSearch listener
+			this.removeChild(this.search);
+			this.removeChild(this.statusDisplay);
+			this.search = null;
+			this.statusDisplay = null;
+		}
+		</script>
+	</Arsd-Custom-Element>
+	`)));
+
+
+	}
+
+	void serveScriptJs(Cgi cgi) {
+		serveChunkedSource(cgi, scriptWithMap(), "text/javascript");
+	}
+	void serveStyleCss(Cgi cgi) {
+		serveChunkedSource(cgi, styleWithMap(), "text/css");
+	}
+	void serveChunkedSource(Cgi cgi, MappedSourceCode[] chunks, string contentType) {
+		cgi.setResponseContentType(contentType);
+		cgi.gzipResponse = true;
+
+		string str;
+		foreach(chunk; chunks) {
+			str ~= chunk.content;
+			str ~= "\n";
+		}
+
+		cgi.header("Sourcemap: " ~ cgi.pathInfo ~ ".map");
+
+		cgi.write(str, true);
+	}
+
+	void serveScriptJsMap(Cgi cgi) {
+		this.serveSourceMap(cgi, this.scriptWithMap());
+	}
+	void serveStyleCssMap(Cgi cgi) {
+		this.serveSourceMap(cgi, this.styleWithMap());
+	}
+	void serveSourceMap(Cgi cgi, MappedSourceCode[] chunks) {
+		import arsd.jsvar;
+
+		string mappingsString;
+		string[] sources;
+
+		int previousSrcIndex = 0;
+		int previousOutputLine = 0;
+		foreach(srcIdx, chunk; chunks) {
+			int outputLine = 0;
+			sources ~= chunk.file;
+
+			void outputLineMapping() {
+				if(mappingsString.length)
+					mappingsString ~= ";";
+
+				// FIXME: if it came from a function the source line may not actually be right but meh
+
+				mappingsString ~= base64VlqEncode(0); // column of line of generated code
+				auto currentSourceIndex = srcIdx - previousSrcIndex;
+				previousSrcIndex = cast(int) srcIdx;
+				mappingsString ~= base64VlqEncode(cast(int) currentSourceIndex); // index of source file name, relative to last ouput
+				auto currentLineNumber = (cast(int) chunk.line + outputLine);
+				auto currentLineNumberRelative = currentLineNumber - previousOutputLine;
+				previousOutputLine = currentLineNumber;
+				mappingsString ~= base64VlqEncode(currentLineNumberRelative); // line in original source, relative to last output if not first, but since we initialize things to zero and subtracting zero is identity, this just works
+				mappingsString ~= base64VlqEncode(0); // column of original source
+
+				outputLine++;
+			}
+
+			foreach(ch; chunk.content) {
+				if(ch == '\n')
+					outputLineMapping();
+			}
+
+			outputLineMapping(); // I always put a \n at the end of a chunk too, beyond what is in the content
+		}
+
+		var map = var.emptyObject;
+		map["version"] = 3;
+		map.sources = sources;
+		map.mappings = mappingsString;
+		map.sourceRoot = "http://localhost:0"; // setting this so it doesn't try to download the files from the server
+		// most everything is optional so ima try to not list too much
+
+		cgi.setResponseContentType("application/json");
+		cgi.gzipResponse = true;
+		cgi.write(map.toJson(), true);
+	}
+
+	/++
+		Provides browser script bindings for all items found in runtime reflection.
+
+		History:
+			Added October 22, 2026
+	+/
+	string javascriptBindings() {
+		return DispatcherMetadata.javascriptBindings();
+	}
+
+	MappedSourceCode[] scriptWithMap() {
+		// source maps use zero-based line numbers so the thing here has to -1 from dmd
+		MappedSourceCode[] ret;
+
+		ret ~= MappedSourceCode(
+			CustomElementExpander.jsRewriteCode,
+			__traits(getLocation, CustomElementExpander.jsRewriteCode)[0],
+			__traits(getLocation, CustomElementExpander.jsRewriteCode)[1] - 1,
+		);
+
+		foreach(ce; getCustomElementExpander()) {
+			ret ~= ce.scriptWrapped();
+		}
+
+		return ret;
+	}
+
+	MappedSourceCode[] styleWithMap() {
+		MappedSourceCode[] ret = [
+			MappedSourceCode(`
 			:root {
 				--mild-border: #ccc;
 				--middle-border: #999;
 				--accent-color: #f2f2f2;
 				--sidebar-color: #fefefe;
 			}
-		` ~ genericFormStyling() ~ genericSiteStyling();
+			`),
+			MappedSourceCode(genericFormStyling()),
+			MappedSourceCode(genericSiteStyling()),
+		];
+
+		foreach(ce; getCustomElementExpander()) {
+			ret ~= ce.styleWrapped();
+		}
+
+		return ret;
+	}
+
+	deprecated("Override scriptWithMap instead and return minimally `super.scriptWithMap() ~ MappedSourceCode(your_script_string)`") string script() {
+		return null;
+	}
+
+	deprecated("Override styleWithMap instead and return minimally `super.styleWithMap() ~ MappedSourceCode(your_style_string)`") string style() {
+		return null;
 	}
 
 	string genericFormStyling() {
@@ -9239,8 +10328,10 @@ q"css
 css";
 	}
 
+	deprecated("Add a `Cgi cgi` parameter now to your override.") Element htmlContainer() { assert(0); }
+
 	import arsd.dom;
-	Element htmlContainer() {
+	Element htmlContainer(Cgi cgi) {
 		auto document = new Document(q"html
 <!DOCTYPE html>
 <html class="no-script">
@@ -9269,7 +10360,7 @@ html", true, true);
 	/// Renders a response as an HTTP error with associated html body
 	void renderBasicError(Cgi cgi, int httpErrorCode) {
 		cgi.setResponseStatus(getHttpCodeText(httpErrorCode));
-		auto c = htmlContainer();
+		auto c = htmlContainer(cgi);
 		c.innerText = getHttpCodeText(httpErrorCode);
 		cgi.setResponseContentType("text/html; charset=utf-8");
 		cgi.write(c.parentDocument.toString(), true);
@@ -9277,6 +10368,37 @@ html", true, true);
 
 	template methodMeta(alias method) {
 		enum methodMeta = null;
+	}
+
+	void presentCsv(E)(Cgi cgi, E[] t) {
+		string[][] csv;
+		string[] header;
+		csv.reserve(t.length + 1);
+		foreach(memberName; __traits(allMembers, E))
+			header ~= memberName;
+		csv ~= header;
+		foreach(item; t) {
+			string[] row;
+
+			import std.conv;
+			foreach(memberName; __traits(allMembers, E))
+				row ~= to!string(__traits(getMember, item, memberName));
+
+			csv ~= row;
+		}
+		presentCsvHelper(cgi, csv);
+	}
+
+	private void presentCsvHelper(Cgi cgi, string[][] csv) {
+		import arsd.csv;
+		string fn = cgi.pathInfo;
+		auto idx = fn.lastIndexOf("/");
+		if(idx != -1)
+			fn = fn[idx +1 .. $];
+		fn ~= ".csv";
+		cgi.setResponseContentType("text/csv");
+		cgi.header("Content-Disposition: attachment; filename="~fn~";");
+		cgi.write(toCsv(csv), true);
 	}
 
 	void presentSuccessfulReturn(T, Meta)(Cgi cgi, T ret, Meta meta, string format) {
@@ -9304,6 +10426,20 @@ html", true, true);
 				cgi.setResponseContentType("application/json");
 				cgi.write(envelope.toJson(), true);
 			break;
+			case "csv":
+				static if(is(T == E[], E)) {
+					// FIXME: if it is an Element we can querySelector("table") and present that...
+					static if(is(E == struct)) {
+						presentCsv(cgi, ret);
+						break;
+					} else static if(is(E == string[])) {
+						presentCsvHelper(cgi, ret);
+						break;
+					}
+					goto default;
+				} else {
+					goto default;
+				}
 			default:
 				cgi.setResponseStatus("406 Not Acceptable"); // not exactly but sort of.
 		}
@@ -9313,7 +10449,10 @@ html", true, true);
 	/// in the default presenter - allowing the function to have full low-level control over the
 	/// response.
 	void presentSuccessfulReturn(T : typeof(null), Meta)(Cgi cgi, T ret, Meta meta, string format) {
-		// nothing intentionally!
+		// if they didn't output anything, we will set the no content response instead of cgi.d's default 200 OK
+		if(cgi.responseStatus is null && !cgi.outputtedResponseData && !cgi.closed)
+			cgi.setResponseStatus("204 No Content");
+		// but otherwise, nothing intentionally!
 	}
 
 	/// Redirections are forwarded to [Cgi.setResponseLocation]
@@ -9360,8 +10499,9 @@ html", true, true);
 
 	/// And the default handler for HTML will call [formatReturnValueAsHtml] and place it inside the [htmlContainer].
 	void presentSuccessfulReturnAsHtml(T)(Cgi cgi, T ret, typeof(null) meta) {
-		auto container = this.htmlContainer();
+		auto container = this.htmlContainer(cgi);
 		container.appendChild(formatReturnValueAsHtml(ret));
+		getCustomElementExpander().apply(container.parentDocument);
 		cgi.write(container.parentDocument.toString(), true);
 	}
 
@@ -9373,24 +10513,36 @@ html", true, true);
 	void presentExceptionalReturn(Meta)(Cgi cgi, Throwable t, Meta meta, string format) {
 		switch(format) {
 			case "html":
-				presentExceptionAsHtml(cgi, t, meta);
+				(cast(CRTP) this).presentExceptionAsHtml(cgi, t, meta);
 			break;
 			case "json":
-				presentExceptionAsJsonImpl(cgi, t);
+				(cast(CRTP) this).presentExceptionAsJson(cgi, t, meta);
 			break;
 			default:
 		}
 	}
 
+	void presentExceptionAsJson(Meta)(Cgi cgi, Throwable t, Meta meta) {
+		presentExceptionAsJsonImpl(cgi, t);
+	}
+
 	private void presentExceptionAsJsonImpl()(Cgi cgi, Throwable t) {
-		cgi.setResponseStatus("500 Internal Server Error");
-		cgi.setResponseContentType("application/json");
-		import arsd.jsvar;
-		var v = var.emptyObject;
-		v.type = typeid(t).toString;
-		v.msg = t.msg;
-		v.fullString = t.toString();
-		cgi.write(v.toJson(), true);
+		if(auto e = cast(HttpCodeException) t) {
+			e.applyToCgi(cgi);
+		} else {
+			cgi.setResponseStatus("500 Internal Server Error");
+
+			cgi.setResponseContentType("application/json");
+			import arsd.jsvar;
+			var v = var.emptyObject;
+			v.type = typeid(t).toString;
+			v.msg = t.msg;
+			debug
+				v.fullString = t.toString();
+			else
+				v.fullString = t.msg;
+			cgi.write(v.toJson(), true);
+		}
 	}
 
 
@@ -9429,26 +10581,28 @@ html", true, true);
 	}
 
 	void presentExceptionAsHtmlImpl(Cgi cgi, Throwable t, Form automaticForm) {
-		if(auto e = cast(ResourceNotFoundException) t) {
-			auto container = this.htmlContainer();
+		if(auto e = cast(HttpCodeException) t) {
+			auto container = this.htmlContainer(cgi);
 
 			container.addChild("p", e.msg);
 
-			if(!cgi.outputtedResponseData)
-				cgi.setResponseStatus("404 Not Found");
+			e.applyToCgi(cgi);
+			getCustomElementExpander().apply(container.parentDocument);
+
 			cgi.write(container.parentDocument.toString(), true);
 		} else if(auto mae = cast(MissingArgumentException) t) {
 			if(automaticForm is null)
 				goto generic;
-			auto container = this.htmlContainer();
+			auto container = this.htmlContainer(cgi);
 			if(cgi.requestMethod == Cgi.RequestMethod.POST)
 				container.appendChild(Element.make("p", "Argument `" ~ mae.argumentName ~ "` of type `" ~ mae.argumentType ~ "` is missing"));
 			container.appendChild(automaticForm);
+			getCustomElementExpander().apply(container.parentDocument);
 
 			cgi.write(container.parentDocument.toString(), true);
 		} else {
 			generic:
-			auto container = this.htmlContainer();
+			auto container = this.htmlContainer(cgi);
 
 			// import std.stdio; writeln(t.toString());
 
@@ -9471,6 +10625,7 @@ html", true, true);
 
 			if(!cgi.outputtedResponseData)
 				cgi.setResponseStatus("500 Internal Server Error");
+			getCustomElementExpander().apply(container.parentDocument);
 			cgi.write(container.parentDocument.toString(), true);
 		}
 	}
@@ -9511,6 +10666,7 @@ html", true, true);
 	+/
 	Element elementFor(T)(string displayName, string name, Element function() udaSuggestion) {
 		import std.traits;
+		import arsd.jsvar;
 
 		auto div = Element.make("div");
 		div.addClass("form-field");
@@ -9555,6 +10711,19 @@ html", true, true);
 			foreach(memberName; __traits(allMembers, T))
 				i.addChild("option", memberName);
 
+		} else static if(is(T == var)) {
+			Element lbl;
+			if(displayName !is null) {
+				lbl = div.addChild("label");
+				lbl.addChild("span", displayName, "label-text");
+				lbl.appendText(" ");
+			} else {
+				lbl = div;
+			}
+			auto i = lbl.addChild("input", name);
+			i.attrs.name = name;
+			i.attrs.placeholder = "json string...";
+			i.attrs.type = "text";
 		} else static if(is(T == struct)) {
 			if(displayName !is null)
 				div.addChild("span", displayName, "label-text");
@@ -9628,7 +10797,6 @@ html", true, true);
 
 	/// creates a form for gathering the function's arguments
 	Form createAutomaticFormForFunction(alias method, T)(T dg) {
-
 		auto form = cast(Form) Element.make("form");
 
 		form.method = "POST"; // FIXME
@@ -9709,6 +10877,7 @@ html", true, true);
 	///
 	Element formatReturnValueAsHtml(T)(T t) {
 		import std.traits;
+		import arsd.jsvar;
 
 		static if(is(T == typeof(null))) {
 			return Element.make("span");
@@ -9726,6 +10895,8 @@ html", true, true);
 			if(t.nextPageUrl.length)
 				e.appendChild(Element.make("a", "Next Page", t.nextPageUrl));
 			return e;
+		} else static if(is(T == var)) {
+			return Element.make("pre", t.toJson());
 		} else static if(isIntegral!T || isSomeString!T || isFloatingPoint!T) {
 			return Element.make("span", to!string(t), "automatic-data-display");
 		} else static if(is(T == V[K], K, V)) {
@@ -9822,7 +10993,7 @@ html", true, true);
 class WebObject {
 	//protected Cgi cgi;
 
-	protected void initialize(Cgi cgi) {
+	deprecated("Move anything you used to do in here to a constructor instead. This method is no longer called and will be removed in a future version.") protected void initialize(Cgi cgi) {
 		//this.cgi = cgi;
 	}
 }
@@ -9957,18 +11128,18 @@ auto serveApi(T)(string urlPrefix) {
 }
 
 private string nextPieceFromSlash(ref string remainingUrl) {
-	if(remainingUrl.length == 0)
-		return remainingUrl;
+	if(remainingUrl.length == 0) {
+		auto ident = remainingUrl;
+		remainingUrl = null;
+		return ident;
+	}
 	int slash = 0;
-	while(slash < remainingUrl.length && remainingUrl[slash] != '/') // && remainingUrl[slash] != '.')
+	while(slash < remainingUrl.length && remainingUrl[slash] != '/')
 		slash++;
 
 	// I am specifically passing `null` to differentiate it vs empty string
 	// so in your ctor, `items` means new T(null) and `items/` means new T("")
 	auto ident = remainingUrl.length == 0 ? null : remainingUrl[0 .. slash];
-	// so if it is the last item, the dot can be used to load an alternative view
-	// otherwise tho the dot is considered part of the identifier
-	// FIXME
 
 	// again notice "" vs null here!
 	if(slash == remainingUrl.length)
@@ -9979,12 +11150,132 @@ private string nextPieceFromSlash(ref string remainingUrl) {
 	return ident;
 }
 
+unittest {
+	string url = "/foo/bar";
+	assert(nextPieceFromSlash(url) == "");
+	assert(nextPieceFromSlash(url) == "foo");
+	assert(nextPieceFromSlash(url) == "bar");
+	assert(nextPieceFromSlash(url) is null);
+	assert(nextPieceFromSlash(url) is null);
+	assert(url is null);
+
+	// same as the above, but instead of foo and bar we get empty strings there too
+	url = "//";
+	assert(nextPieceFromSlash(url) == "");
+	assert(nextPieceFromSlash(url) == "");
+	assert(nextPieceFromSlash(url) == "");
+	assert(nextPieceFromSlash(url) is null);
+	assert(nextPieceFromSlash(url) is null);
+}
+
 /++
 	UDA used to indicate to the [dispatcher] that a trailing slash should always be added to or removed from the url. It will do it as a redirect header as-needed.
 +/
 enum AddTrailingSlash;
 /// ditto
 enum RemoveTrailingSlash;
+
+private bool needsSubresourceId(T)() {
+	static if(is(typeof(T.__ctor) P == __parameters)) {
+		foreach(pidx, param; P) {
+			static if(is(param == string)) {
+				bool special;
+				foreach(attr; __traits(getAttributes, P[pidx .. pidx + 1])) {
+					special = true;
+				}
+				if(!special)
+					return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+// also see mustNotBeSetFromWebParams
+private template populateFactoryOrConstructorArgs(alias ctor, Presenter, P2...) {
+	static if(is(typeof(ctor) P == __parameters))
+	void populateFactoryOrConstructorArgs(Cgi cgi, Presenter presenter, scope string delegate() subresourceId, ref typeof(P2) params) {
+		foreach(pidx, param; P) {
+			static if(is(param : Cgi)) {
+				static assert(!is(param == immutable));
+				cast() params[pidx] = cgi;
+			} else static if(is(param == typeof(presenter))) {
+				cast() param[pidx] = presenter;
+			} else static if(is(param == Session!D, D)) {
+				static assert(!is(param == immutable));
+				cast() params[pidx] = cgi.getSessionObject!D();
+			} else {
+				static if(hasIfCalledFromWeb!(__traits(getAttributes, P[pidx .. pidx + 1]))) {
+					foreach(uda; __traits(getAttributes, P[pidx .. pidx + 1])) {
+						static if(is(uda == ifCalledFromWeb!func, alias func)) {
+							static if(is(typeof(func(cgi))))
+								params[pidx] = func(cgi);
+							else
+								params[pidx] = func();
+						}
+					}
+				} else {
+					static if(__traits(compiles, { params[pidx] = param.getAutomaticallyForCgi(cgi); } )) {
+						params[pidx] = param.getAutomaticallyForCgi(cgi);
+					} else static if(is(param == string)) {
+						bool special = false;
+						string headerName = null;
+						foreach(attr; __traits(getAttributes, P[pidx .. pidx + 1])) {
+							static if(is(typeof(attr) == viaHeader)) {
+								special = true;
+								headerName = attr.headerName;
+							}
+						}
+						if(special) {
+							if(headerName in cgi.requestHeaders)
+								params[pidx] = cgi.requestHeaders[headerName];
+							else
+								{} // FIXME: default?
+						} else {
+							auto ident = subresourceId();
+							if(ident is null) {
+								/+
+								// trailing slash mandated on subresources
+								cgi.setResponseLocation(cgi.pathInfo ~ "/");
+								return true;
+								+/
+							}
+							params[pidx] = ident;
+						}
+					} else static assert(0, "illegal type for subresource " ~ param.stringof);
+				}
+			}
+		}
+	}
+}
+
+unittest {
+	alias Presenter = typeof(null);
+	static int func() {
+		return 55;
+	}
+	static class A : WebObject {
+		// various types are generally restricted from constructor/factory functions
+		// unless they are marked with the ifCalledFromWeb function to inject them
+		this(@ifCalledFromWeb!func int a) {
+			assert(a == 55);
+		}
+	}
+	A a = apiObjectFactory!(A, Presenter)(null, null, null, null);
+	assert(a !is null);
+}
+
+private T apiObjectFactory(T, Presenter)(Cgi cgi, Presenter presenter, string remainingUrl, string subresourceId) {
+	static if(is(typeof(T.__ctor) P == __parameters)) {
+		P params;
+		populateFactoryOrConstructorArgs!(T.__ctor, Presenter, P)(cgi, presenter, () { return subresourceId; }, params);
+
+		return new T(params);
+	} else {
+		return new T();
+	}
+}
 
 private auto serveApiInternal(T)(string urlPrefix) {
 
@@ -9994,77 +11285,200 @@ private auto serveApiInternal(T)(string urlPrefix) {
 	static bool internalHandler(Presenter)(string urlPrefix, Cgi cgi, Presenter presenter, immutable void* details) {
 		string remainingUrl = cgi.pathInfo[urlPrefix.length .. $];
 
-		try {
-			// see duplicated code below by searching subresource_ctor
-			// also see mustNotBeSetFromWebParams
 
-			static if(is(typeof(T.__ctor) P == __parameters)) {
+		static immutable Cgi.RequestMethod[] toAttemptForOptions = [
+			Cgi.RequestMethod.OPTIONS,
+			Cgi.RequestMethod.GET,
+			Cgi.RequestMethod.POST,
+			Cgi.RequestMethod.DELETE,
+			Cgi.RequestMethod.PATCH,
+			Cgi.RequestMethod.PUT,
+			// QUERY and HEAD are integrated with GET here and the others should not even be offered
+		];
+
+		//bool[toAttemptForOptions.length] optionsHits = false;
+		int optionsAttemptPosition = 0;
+
+		Cgi.RequestMethod effectiveRequestMethod;
+		if(cgi.requestMethod == Cgi.RequestMethod.QUERY || cgi.requestMethod == Cgi.RequestMethod.HEAD)
+			effectiveRequestMethod = Cgi.RequestMethod.GET;
+		else
+			effectiveRequestMethod = cgi.requestMethod;
+
+		options_loop:
+		if(cgi.requestMethod == Cgi.RequestMethod.OPTIONS) {
+			effectiveRequestMethod = toAttemptForOptions[optionsAttemptPosition];
+		}
+
+		// gotta extract the resource id first, if there is going to be one, or else the method match later won't work
+		// since the lazy factory would otherwise mutate remainingUrl late (nextPieceFromSlash takes it as ref)
+		string subresourceId = needsSubresourceId!T ? nextPieceFromSlash(remainingUrl) : null;
+
+		bool hit;
+
+		try {
+			hit = internalHandlerWithObject!T(effectiveRequestMethod, arsd.core.toDelegate(&apiObjectFactory!(T, Presenter)), subresourceId, remainingUrl, cgi, presenter);
+		} catch(Throwable t) {
+			if(cgi.closed)
+				throw t;
+			static if(is(typeof(T.__ctor))) {
+				presenter.presentExceptionalReturn(cgi, t, presenter.methodMeta!(__traits(getMember, T, "__ctor")), presenter.desiredFormat(cgi, null));
+			} else {
+				presenter.presentExceptionalReturn(cgi, t, null, presenter.desiredFormat(cgi, null));
+			}
+			return true;
+		}
+
+		if(cgi.requestMethod == Cgi.RequestMethod.OPTIONS) {
+			// this whole thing is about trying to automatically determine what the options are
+			// but i don't think that is really necessary, and actually running the constructors provides
+			// value in stuff like doing auth checks too, which gets awkward if it tries to test all the possibilities;
+			// the ctors may be run multiple times. so im going with basically just leaving OPTIONS as calling constructors
+			// but nothing else UNLESS there is an *explicit* OPTIONS handler on that path. It will not 404 however if ANYTHING
+			// matches on the path.
+
+			// optionsHits[optionsAttemptPosition] = hit;
+			optionsAttemptPosition++;
+			if(optionsAttemptPosition == toAttemptForOptions.length) {
+				// haven't found a hit yet, so there must not be one, do normal 404 processing (or try the next object)
+				return false;
+			} else {
+				// we will return on the first hit...
+				if(hit) {
+					// https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS
+					// peek behind the curtain to see if they set something already
+					if(cgi.responseStatus is null) {
+						cgi.setResponseStatus("204 No Content");
+						cgi.write("", true);
+					}
+
+					return true;
+				} else {
+					goto options_loop;
+				}
+			}
+		}
+
+		return hit;
+	}
+
+	static bool apiObjectMethodCaller(T, string methodName, size_t overloadIdx, Presenter, ParentObjectFactory)(Cgi.RequestMethod effectiveRequestMethod, string remainingUrl, string subresourceId, Cgi cgi, ParentObjectFactory objFactory, Presenter presenter) {
+		alias overload = __traits(getOverloads, T, methodName)[overloadIdx];
+
+		static if(is(typeof(overload) P == __parameters))
+		static if(is(typeof(overload) R == return)) {
+			static if(is(R : WebObject)) {
+				// if it returns a WebObject, it is considered a subresource. That means the url is dispatched like the ctor above in the apiObjectFactory.
+
+				// the only argument it is allowed to take, outside of cgi, session, and set up thingies, is a single string
+
+				// subresource_ctor
+
+				EnsureSubresourceRegistration!(T, urlify(methodName), R)();
+
 				P params;
 
-				foreach(pidx, param; P) {
-					static if(is(param : Cgi)) {
-						static assert(!is(param == immutable));
-						cast() params[pidx] = cgi;
-					} else static if(is(param == Session!D, D)) {
-						static assert(!is(param == immutable));
-						cast() params[pidx] = cgi.getSessionObject!D();
+				populateFactoryOrConstructorArgs!(overload, Presenter, P)(cgi, presenter, () { return nextPieceFromSlash(remainingUrl); }, params);
 
+				R factory(Cgi cgi, Presenter presenter, string remainingUrl, string subresourceId) {
+					T obj = objFactory(cgi, presenter, remainingUrl, subresourceId);
+					if(obj is null || cgi.closed)
+						return null;
+					// yes, i need to spell out R and P here or else it will just give me the address of the first overload, not the specific overload im requesting
+					scope R delegate(P) overloadDg = &(__traits(getOverloads, obj, methodName)[overloadIdx]);
+					return overloadDg(params);
+				}
+				return internalHandlerWithObject!(R, Presenter)(effectiveRequestMethod, &factory, subresourceId, remainingUrl, cgi, presenter);
+			} else {
+				// 404 it if any url left - not a subresource means we don't get to play with that!
+				if(remainingUrl.length) {
+					return false;
+				}
+
+				bool automaticForm;
+
+				foreach(attr; __traits(getAttributes, overload))
+					static if(is(attr == AddTrailingSlash)) {
+						if(remainingUrl is null) {
+							cgi.setResponseLocation(cgi.pathInfo ~ "/");
+							return true;
+						}
+					} else static if(is(attr == RemoveTrailingSlash)) {
+						if(remainingUrl !is null) {
+							cgi.setResponseLocation(cgi.pathInfo[0 .. lastIndexOf(cgi.pathInfo, "/")]);
+							return true;
+						}
+
+					} else static if(__traits(isSame, AutomaticForm, attr)) {
+						automaticForm = true;
+					}
+
+				auto format = presenter.desiredFormat(cgi, defaultFormat!overload());
+				auto wantsFormFormat = format.startsWith("form-");
+
+				if(cgi.requestMethod == Cgi.RequestMethod.OPTIONS) {
+					if(effectiveRequestMethod == Cgi.RequestMethod.OPTIONS) {
+						// if we actually got a hit on an OPTIONS handler, we DO want to call it, and thus do NOT return early
+
+						// thus this space is intentionally left blank
 					} else {
-						static if(hasIfCalledFromWeb!(__traits(getAttributes, P[pidx .. pidx + 1]))) {
-							foreach(uda; __traits(getAttributes, P[pidx .. pidx + 1])) {
-								static if(is(uda == ifCalledFromWeb!func, alias func)) {
-									static if(is(typeof(func(cgi))))
-										params[pidx] = func(cgi);
-									else
-										params[pidx] = func();
-								}
+						// but otherwise, on an OPTIONS request, we do NOT want to actually all the method, just construct the
+						// object that contains it (and hopefully that is the object we care about), which was done by the factory
+						// just now, so we can just return true, signaling we handled it to the caller but doing nothing more.
+
+						auto requestedCorsMethod = cgi.requestHeaders.get("access-control-request-method", null);
+						if(requestedCorsMethod !is null) {
+							// if there was a specific method requested, we want to match that one specifically
+							// so we construct the right object
+							if(requestedCorsMethod.toUpper == to!string(effectiveRequestMethod)) {
+								T obj = objFactory(cgi, presenter, remainingUrl, subresourceId);
+								return true;
+							} else {
+								return false;
 							}
 						} else {
-
-							static if(__traits(compiles, { params[pidx] = param.getAutomaticallyForCgi(cgi); } )) {
-								params[pidx] = param.getAutomaticallyForCgi(cgi);
-							} else static if(is(param == string)) {
-								auto ident = nextPieceFromSlash(remainingUrl);
-								params[pidx] = ident;
-							} else static assert(0, "illegal type for subresource " ~ param.stringof);
+							// otherwise, just take the first hit we get
+							T obj = objFactory(cgi, presenter, remainingUrl, subresourceId);
+							return true;
 						}
+						assert(0);
 					}
 				}
 
-				auto obj = new T(params);
-			} else {
-				auto obj = new T();
-			}
+				T obj = objFactory(cgi, presenter, remainingUrl, subresourceId);
+				if(obj is null || cgi.closed)
+					return true;
 
-			return internalHandlerWithObject(obj, remainingUrl, cgi, presenter);
-		} catch(Throwable t) {
-			switch(cgi.request("format", cgi.isCalledWithCommandLineArguments ? "json" : "html")) {
-				case "html":
-					static void dummy() {}
-					presenter.presentExceptionAsHtml(cgi, t, null);
+				// yes, i need to spell out R and P here or else it will just give me the address of the first overload, not the specific overload im requesting
+				scope R delegate(P) overloadDg = &(__traits(getOverloads, obj, methodName)[overloadIdx]);
+
+				if(wantsFormFormat || (automaticForm && cgi.requestMethod == Cgi.RequestMethod.GET)) {
+					// Should I still show the form on a json thing? idk...
+					auto ret = presenter.createAutomaticFormForFunction!(overload)(overloadDg);
+					presenter.presentSuccessfulReturn(cgi, ret, presenter.methodMeta!(overload), wantsFormFormat ? format["form_".length .. $] : "html");
+					return true;
+				}
+
+				if(!cgi.closed)
+				try {
+					// a void return (or typeof(null) lol) means you, the user, is doing it yourself. Gives full control.
+					auto ret = callFromCgi!(overload)(overloadDg, cgi);
+					presenter.presentSuccessfulReturn(cgi, ret, presenter.methodMeta!overload, format);
+				} catch(Throwable t) {
+					// presenter.presentExceptionAsHtml!(__traits(getOverloads, obj, methodName)[idx])(cgi, t, &(__traits(getOverloads, obj, methodName)[idx]));
+					presenter.presentExceptionalReturn(cgi, t, presenter.methodMeta!overload, format);
+				}
 				return true;
-				case "json":
-					var envelope = var.emptyObject;
-					envelope.success = false;
-					envelope.result = null;
-					envelope.error = t.toString();
-					cgi.setResponseContentType("application/json");
-					cgi.write(envelope.toJson(), true);
-				return true;
-				default:
-					throw t;
-				// return true;
+			//}}
+
+			//cgi.header("Accept: POST"); // FIXME list the real thing
+			//cgi.setResponseStatus("405 Method Not Allowed"); // again, not exactly, but sort of. no overload matched our args, almost certainly due to http verb filtering.
+			//return true;
 			}
-			// return true;
 		}
-
-		assert(0);
 	}
 
-	static bool internalHandlerWithObject(T, Presenter)(T obj, string remainingUrl, Cgi cgi, Presenter presenter) {
-
-		obj.initialize(cgi);
-
+	static bool internalHandlerWithObject(T, Presenter)(Cgi.RequestMethod effectiveRequestMethod, scope T delegate(Cgi cgi, Presenter presenter, string remainingUrl, string subresourceId) objFactory, string subresourceId, string remainingUrl, Cgi cgi, Presenter presenter) {
 		/+
 			Overload rules:
 				Any unique combination of HTTP verb and url path can be dispatched to function overloads
@@ -10085,214 +11499,82 @@ private auto serveApiInternal(T)(string urlPrefix) {
 		if(methodNameFromUrl is null)
 			methodNameFromUrl = "__null";
 
-		string hack = to!string(cgi.requestMethod) ~ " " ~ methodNameFromUrl;
+		string hack = to!string(effectiveRequestMethod) ~ " " ~ methodNameFromUrl;
 
 		if(remainingUrl.length)
 			hack ~= "/";
 
-		switch(hack) {
+		bool hit = false;
+		sw: switch(hack) {
 			foreach(methodName; __traits(derivedMembers, T))
 			static if(methodName != "__ctor")
 			foreach(idx, overload; __traits(getOverloads, T, methodName)) {
-			static if(is(typeof(overload) P == __parameters))
-			static if(is(typeof(overload) R == return))
-			static if(__traits(getProtection, overload) == "public" || __traits(getProtection, overload) == "export")
-			{
-			static foreach(urlNameForMethod; urlNamesForMethod!(overload, urlify(methodName)))
-			case urlNameForMethod:
-
-				static if(is(R : WebObject)) {
-					// if it returns a WebObject, it is considered a subresource. That means the url is dispatched like the ctor above.
-
-					// the only argument it is allowed to take, outside of cgi, session, and set up thingies, is a single string
-
-					// subresource_ctor
-					// also see mustNotBeSetFromWebParams
-
-					P params;
-
-					string ident;
-
-					foreach(pidx, param; P) {
-						static if(is(param : Cgi)) {
-							static assert(!is(param == immutable));
-							cast() params[pidx] = cgi;
-						} else static if(is(param == typeof(presenter))) {
-							cast() param[pidx] = presenter;
-						} else static if(is(param == Session!D, D)) {
-							static assert(!is(param == immutable));
-							cast() params[pidx] = cgi.getSessionObject!D();
-						} else {
-							static if(hasIfCalledFromWeb!(__traits(getAttributes, P[pidx .. pidx + 1]))) {
-								foreach(uda; __traits(getAttributes, P[pidx .. pidx + 1])) {
-									static if(is(uda == ifCalledFromWeb!func, alias func)) {
-										static if(is(typeof(func(cgi))))
-											params[pidx] = func(cgi);
-										else
-											params[pidx] = func();
-									}
-								}
-							} else {
-
-								static if(__traits(compiles, { params[pidx] = param.getAutomaticallyForCgi(cgi); } )) {
-									params[pidx] = param.getAutomaticallyForCgi(cgi);
-								} else static if(is(param == string)) {
-									ident = nextPieceFromSlash(remainingUrl);
-									if(ident is null) {
-										// trailing slash mandated on subresources
-										cgi.setResponseLocation(cgi.pathInfo ~ "/");
-										return true;
-									} else {
-										params[pidx] = ident;
-									}
-								} else static assert(0, "illegal type for subresource " ~ param.stringof);
-							}
-						}
-					}
-
-					auto nobj = (__traits(getOverloads, obj, methodName)[idx])(ident);
-					return internalHandlerWithObject!(typeof(nobj), Presenter)(nobj, remainingUrl, cgi, presenter);
-				} else {
-					// 404 it if any url left - not a subresource means we don't get to play with that!
-					if(remainingUrl.length)
-						return false;
-
-					bool automaticForm;
-
-					foreach(attr; __traits(getAttributes, overload))
-						static if(is(attr == AddTrailingSlash)) {
-							if(remainingUrl is null) {
-								cgi.setResponseLocation(cgi.pathInfo ~ "/");
-								return true;
-							}
-						} else static if(is(attr == RemoveTrailingSlash)) {
-							if(remainingUrl !is null) {
-								cgi.setResponseLocation(cgi.pathInfo[0 .. lastIndexOf(cgi.pathInfo, "/")]);
-								return true;
-							}
-
-						} else static if(__traits(isSame, AutomaticForm, attr)) {
-							automaticForm = true;
-						}
-
-				/+
-				int zeroArgOverload = -1;
-				int overloadCount = cast(int) __traits(getOverloads, T, methodName).length;
-				bool calledWithZeroArgs = true;
-				foreach(k, v; cgi.get)
-					if(k != "format") {
-						calledWithZeroArgs = false;
-						break;
-					}
-				foreach(k, v; cgi.post)
-					if(k != "format") {
-						calledWithZeroArgs = false;
-						break;
-					}
-
-				// first, we need to go through and see if there is an empty one, since that
-				// changes inside. But otherwise, all the stuff I care about can be done via
-				// simple looping (other improper overloads might be flagged for runtime semantic check)
-				//
-				// an argument of type Cgi is ignored for these purposes
-				static foreach(idx, overload; __traits(getOverloads, T, methodName)) {{
-					static if(is(typeof(overload) P == __parameters))
-						static if(P.length == 0)
-							zeroArgOverload = cast(int) idx;
-						else static if(P.length == 1 && is(P[0] : Cgi))
-							zeroArgOverload = cast(int) idx;
-				}}
-				// FIXME: static assert if there are multiple non-zero-arg overloads usable with a single http method.
-				bool overloadHasBeenCalled = false;
-				static foreach(idx, overload; __traits(getOverloads, T, methodName)) {{
-					bool callFunction = true;
-					// there is a zero arg overload and this is NOT it, and we have zero args - don't call this
-					if(overloadCount > 1 && zeroArgOverload != -1 && idx != zeroArgOverload && calledWithZeroArgs)
-						callFunction = false;
-					// if this is the zero-arg overload, obviously it cannot be called if we got any args.
-					if(overloadCount > 1 && idx == zeroArgOverload && !calledWithZeroArgs)
-						callFunction = false;
-
-					// FIXME: so if you just add ?foo it will give the error below even when. this might not be a great idea.
-
-					bool hadAnyMethodRestrictions = false;
-					bool foundAcceptableMethod = false;
-					foreach(attr; __traits(getAttributes, overload)) {
-						static if(is(typeof(attr) == Cgi.RequestMethod)) {
-							hadAnyMethodRestrictions = true;
-							if(attr == cgi.requestMethod)
-								foundAcceptableMethod = true;
-						}
-					}
-
-					if(hadAnyMethodRestrictions && !foundAcceptableMethod)
-						callFunction = false;
-
-					/+
-						The overloads we really want to allow are the sane ones
-						from the web perspective. Which is likely on HTTP verbs,
-						for the most part, but might also be potentially based on
-						some args vs zero args, or on argument names. Can't really
-						do argument types very reliable through the web though; those
-						should probably be different URLs.
-
-						Even names I feel is better done inside the function, so I'm not
-						going to support that here. But the HTTP verbs and zero vs some
-						args makes sense - it lets you define custom forms pretty easily.
-
-						Moreover, I'm of the opinion that empty overload really only makes
-						sense on GET for this case. On a POST, it is just a missing argument
-						exception and that should be handled by the presenter. But meh, I'll
-						let the user define that, D only allows one empty arg thing anyway
-						so the method UDAs are irrelevant.
-					+/
-					if(callFunction)
-				+/
-
-					auto format = cgi.request("format", cgi.isCalledWithCommandLineArguments ? "json" : defaultFormat!overload());
-					auto wantsFormFormat = format.startsWith("form-");
-
-					if(wantsFormFormat || (automaticForm && cgi.requestMethod == Cgi.RequestMethod.GET)) {
-						// Should I still show the form on a json thing? idk...
-						auto ret = presenter.createAutomaticFormForFunction!((__traits(getOverloads, obj, methodName)[idx]))(&(__traits(getOverloads, obj, methodName)[idx]));
-						presenter.presentSuccessfulReturn(cgi, ret, presenter.methodMeta!(__traits(getOverloads, obj, methodName)[idx]), wantsFormFormat ? format["form_".length .. $] : "html");
-						return true;
-					}
-
-					try {
-						// a void return (or typeof(null) lol) means you, the user, is doing it yourself. Gives full control.
-						auto ret = callFromCgi!(__traits(getOverloads, obj, methodName)[idx])(&(__traits(getOverloads, obj, methodName)[idx]), cgi);
-						presenter.presentSuccessfulReturn(cgi, ret, presenter.methodMeta!(__traits(getOverloads, obj, methodName)[idx]), format);
-					} catch(Throwable t) {
-						// presenter.presentExceptionAsHtml!(__traits(getOverloads, obj, methodName)[idx])(cgi, t, &(__traits(getOverloads, obj, methodName)[idx]));
-						presenter.presentExceptionalReturn(cgi, t, presenter.methodMeta!(__traits(getOverloads, obj, methodName)[idx]), format);
-					}
-					return true;
-				//}}
-
-				//cgi.header("Accept: POST"); // FIXME list the real thing
-				//cgi.setResponseStatus("405 Method Not Allowed"); // again, not exactly, but sort of. no overload matched our args, almost certainly due to http verb filtering.
-				//return true;
+				static if(is(typeof(overload) P == __parameters))
+				static if(is(typeof(overload) R == return))
+				static if(__traits(getProtection, overload) == "public" || __traits(getProtection, overload) == "export")
+				static foreach(urlNameForMethod; urlNamesForMethod!(overload, urlify(methodName))) {
+				case urlNameForMethod:
+					hit = apiObjectMethodCaller!(T, methodName, idx)(effectiveRequestMethod, remainingUrl, subresourceId, cgi, objFactory, presenter);
+					break sw;
 				}
 			}
-			}
 			case "GET script.js":
-				cgi.setResponseContentType("text/javascript");
-				cgi.gzipResponse = true;
-				cgi.write(presenter.script(), true);
-				return true;
+				if(cgi.requestMethod != Cgi.RequestMethod.OPTIONS)
+					presenter.serveScriptJs(cgi);
+				hit = true;
+				break sw;
+			case "GET script.js.map":
+				if(cgi.requestMethod != Cgi.RequestMethod.OPTIONS)
+					presenter.serveScriptJsMap(cgi);
+				hit = true;
+				break sw;
 			case "GET style.css":
-				cgi.setResponseContentType("text/css");
-				cgi.gzipResponse = true;
-				cgi.write(presenter.style(), true);
-				return true;
+				if(cgi.requestMethod != Cgi.RequestMethod.OPTIONS)
+					presenter.serveStyleCss(cgi);
+				hit = true;
+				break sw;
+			case "GET style.css.map":
+				if(cgi.requestMethod != Cgi.RequestMethod.OPTIONS)
+					presenter.serveStyleCssMap(cgi);
+				hit = true;
+				break sw;
 			default:
-				return false;
+				hit = false;
 		}
 
-		assert(0);
+		return hit;
 	}
-	return DispatcherDefinition!internalHandler(urlPrefix, false);
+	return DispatcherDefinition!(internalHandler, typeof(null), apiMetadataFactory!T)(urlPrefix, false, null);
+}
+
+string base64VlqEncode(int i) {
+	uint toEncode;
+	bool isNegative;
+	if(i < 0) {
+		toEncode = -i;
+		isNegative = true;
+	} else {
+		toEncode = i;
+	}
+
+	toEncode <<= 1;
+	if(isNegative)
+		toEncode |= 1;
+
+	char[16] buffer = 0;
+	int bufferPos = 0;
+
+	do {
+		auto n = toEncode & 0b11111;
+		toEncode >>= 5;
+
+		if(toEncode)
+			n |= 32; // continuation bit
+
+		buffer[bufferPos++] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[n];
+	} while(toEncode);
+
+	return buffer[0 .. bufferPos].idup;
 }
 
 string defaultFormat(alias method)() {
@@ -10303,7 +11585,7 @@ string defaultFormat(alias method)() {
 				return attr.value;
 		}
 	}
-	return "html";
+	return null;
 }
 
 struct Paginated(T) {
@@ -10324,6 +11606,10 @@ template urlNamesForMethod(alias method, string default_) {
 		foreach(attr; __traits(getAttributes, method)) {
 			static if(is(typeof(attr) == Cgi.RequestMethod)) {
 				verb = attr;
+				if(verb == Cgi.RequestMethod.HEAD)
+					assert(0, "Explicit HEAD handlers will never be called; it calls the GET handler instead and discards the returned body.");
+				if(verb == Cgi.RequestMethod.QUERY)
+					assert(0, "Explicit QUERY handlers will never be called; it calls the GET handler instead using the passed body variables.");
 				if(foundVerb)
 					assert(0, "Multiple http verbs on one function is not currently supported");
 				foundVerb = true;
@@ -10353,8 +11639,18 @@ template urlNamesForMethod(alias method, string default_) {
 				if(hasAutomaticForm) {
 					ret ~= "GET " ~ def;
 					ret ~= "POST " ~ def;
+					// handled as special cases at the dispatch site
+					//ret ~= "QUERY " ~ def;
+					//ret ~= "HEAD " ~ def;
 				} else {
 					ret ~= to!string(verb) ~ " " ~ def;
+					// handled as special cases at the dispatch site
+					/+
+					if(verb == Cgi.RequestMethod.GET) {
+						ret ~= "QUERY " ~ def;
+						ret ~= "HEAD " ~ def;
+					}
+					+/
 				}
 			}
 		} else static assert(0);
@@ -10686,7 +11982,7 @@ auto serveRestObject(T)(string urlPrefix) {
 
 		return restObjectServeHandler!T(cgi, presenter, url);
 	}
-	return DispatcherDefinition!internalHandler(urlPrefix, false);
+	return DispatcherDefinition!internalHandler(urlPrefix, false, null);
 }
 
 /+
@@ -10724,7 +12020,6 @@ bool restObjectServeHandler(T, Presenter)(Cgi cgi, Presenter presenter, string u
 	// FIXME: support precondition failed, if-modified-since, expectation failed, etc.
 
 	auto obj = new T();
-	obj.initialize(cgi);
 	// FIXME: populate reflection info delegates
 
 
@@ -10733,11 +12028,13 @@ bool restObjectServeHandler(T, Presenter)(Cgi cgi, Presenter presenter, string u
 		case "script.js":
 			cgi.setResponseContentType("text/javascript");
 			cgi.gzipResponse = true;
+			cgi.setResponseExpiresRelative(60 * 3);
 			cgi.write(presenter.script(), true);
 			return true;
 		case "style.css":
 			cgi.setResponseContentType("text/css");
 			cgi.gzipResponse = true;
+			cgi.setResponseExpiresRelative(60 * 3);
 			cgi.write(presenter.style(), true);
 			return true;
 		default:
@@ -10764,7 +12061,7 @@ bool restObjectServeHandler(T, Presenter)(Cgi cgi, Presenter presenter, string u
 			cgi.setResponseContentType("application/json");
 			cgi.write(obj.toJson().toString, true);
 		} else {
-			auto container = presenter.htmlContainer();
+			auto container = presenter.htmlContainer(cgi);
 			if(addFormLinks) {
 				static if(is(T : CollectionOf!(C), C))
 				container.appendHtml(`
@@ -10791,6 +12088,8 @@ bool restObjectServeHandler(T, Presenter)(Cgi cgi, Presenter presenter, string u
 
 	try
 	switch(cgi.requestMethod) {
+		case Cgi.RequestMethod.QUERY:
+		QUERY:
 		case Cgi.RequestMethod.GET:
 			// I could prolly use template this parameters in the implementation above for some reflection stuff.
 			// sure, it doesn't automatically work in subclasses... but I instantiate here anyway...
@@ -10799,10 +12098,11 @@ bool restObjectServeHandler(T, Presenter)(Cgi cgi, Presenter presenter, string u
 			// even if the format is json, it could actually send out the links and formats, but really there i'ma be meh.
 			switch(cgi.request("_method", "GET")) {
 				case "GET":
+				case "QUERY":
 					static if(is(T : CollectionOf!(C), C)) {
 						auto results = obj.index();
 						if(cgi.request("format", "html") == "html") {
-							auto container = presenter.htmlContainer();
+							auto container = presenter.htmlContainer(cgi);
 							auto html = presenter.formatReturnValueAsHtml(results.results);
 							container.appendHtml(`
 								<form>
@@ -10838,7 +12138,7 @@ bool restObjectServeHandler(T, Presenter)(Cgi cgi, Presenter presenter, string u
 				case "PUT":
 				case "POST":
 					// an editing form for the object
-					auto container = presenter.htmlContainer();
+					auto container = presenter.htmlContainer(cgi);
 					static if(__traits(compiles, () { auto o = new obj.PostProxy(); })) {
 						auto form = (cgi.request("_method") == "POST") ? presenter.createAutomaticFormForObject(new obj.PostProxy()) : presenter.createAutomaticFormForObject(obj);
 					} else {
@@ -10851,7 +12151,7 @@ bool restObjectServeHandler(T, Presenter)(Cgi cgi, Presenter presenter, string u
 				break;
 				case "DELETE":
 					// FIXME: a delete form for the object (can be phrased "are you sure?")
-					auto container = presenter.htmlContainer();
+					auto container = presenter.htmlContainer(cgi);
 					container.appendHtml(`
 						<form method="POST">
 							Are you sure you want to delete this item?
@@ -10875,6 +12175,8 @@ bool restObjectServeHandler(T, Presenter)(Cgi cgi, Presenter presenter, string u
 					goto PATCH;
 				case "DELETE":
 					goto DELETE;
+				case "QUERY":
+					goto QUERY;
 				case "POST":
 					static if(__traits(compiles, () { auto o = new obj.PostProxy(); })) {
 						auto p = new obj.PostProxy();
@@ -10996,32 +12298,6 @@ auto serveStaticFile(string urlPrefix, string filename = null, string contentTyp
 		return true;
 	}
 	return DispatcherDefinition!(internalHandler, DispatcherDetails)(urlPrefix, true, DispatcherDetails(filename, contentType));
-}
-
-/++
-	Serves static data. To be used with [dispatcher].
-
-	History:
-		Added October 31, 2021
-+/
-auto serveStaticData(string urlPrefix, immutable(void)[] data, string contentType = null) {
-	assert(urlPrefix[0] == '/');
-	if(contentType is null) {
-		contentType = contentTypeFromFileExtension(urlPrefix);
-	}
-
-	static struct DispatcherDetails {
-		immutable(void)[] data;
-		string contentType;
-	}
-
-	static bool internalHandler(string urlPrefix, Cgi cgi, Object presenter, DispatcherDetails details) {
-		cgi.setCache(true);
-		cgi.setResponseContentType(details.contentType);
-		cgi.write(details.data, true);
-		return true;
-	}
-	return DispatcherDefinition!(internalHandler, DispatcherDetails)(urlPrefix, true, DispatcherDetails(data, contentType));
 }
 
 string contentTypeFromFileExtension(string filename) {
@@ -11172,20 +12448,28 @@ auto dispatchTo(alias handler)(string urlPrefix) {
 		return handler(DispatcherData!Presenter(cgi, presenter, urlPrefix.length));
 	}
 
-	return DispatcherDefinition!(internalHandler)(urlPrefix, false);
+	return DispatcherDefinition!(internalHandler)(urlPrefix, false, null);
 }
 
 /++
 	See [serveStaticFile] if you want to serve a file off disk.
 
 	History:
-		Added January 28, 2023 (dub v11.0)
+		Originally added October 31, 2021
+
+		Suggested download overload added January 28, 2023 (dub v11.0)
+
+		Two overloads merged on October 24, 2026
 +/
-auto serveStaticData(string urlPrefix, immutable(ubyte)[] data, string contentType, string filenameToSuggestAsDownload = null) {
+auto serveStaticData(string urlPrefix, immutable(void)[] data, string contentType = null, string filenameToSuggestAsDownload = null) {
 	assert(urlPrefix[0] == '/');
 
+	if(contentType is null) {
+		contentType = contentTypeFromFileExtension(urlPrefix);
+	}
+
 	static struct DispatcherDetails {
-		immutable(ubyte)[] data;
+		immutable(void)[] data;
 		string contentType;
 		string filenameToSuggestAsDownload;
 	}
@@ -11329,7 +12613,7 @@ auto dispatchSubsection(alias PreRequestFilter, NewPresenter, definitions...)(st
 		}
 	}
 
-	return DispatcherDefinition!(internalHandler)(urlPrefix, false);
+	return DispatcherDefinition!(internalHandler)(urlPrefix, false, null);
 }
 
 /++
@@ -11354,6 +12638,12 @@ auto dispatchSubsection(alias PreRequestFilter, NewPresenter, definitions...)(st
 	[dispatchTo] will send the request to another function for handling.
 +/
 template dispatcher(definitions...) {
+	static foreach(definition; definitions)
+		@(arsd.core.standalone) shared static this() @system {
+			DispatcherMetadata.allMeta_ ~= definition.metadataFactory(definition.urlPrefix, definition.rejectFurther, definition.details);
+		}
+
+
 	bool dispatcher(Presenter)(Cgi cgi, Presenter presenterArg = null) {
 		static if(is(Presenter == typeof(null))) {
 			static class GenericWebPresenter : WebPresenter!(GenericWebPresenter) {}
@@ -11392,8 +12682,6 @@ template dispatcher(definitions...) {
 		return false;
 	}
 }
-
-});
 
 private struct StackBuffer {
 	char[1024] initial = void;
@@ -11534,12 +12822,29 @@ bool apiDispatcher()(Cgi cgi) {
 +/
 version(linux)
 private extern(C) int eventfd (uint initval, int flags) nothrow @trusted @nogc;
+
+void printBindings(string arg) {
+	switch(arg) {
+		case "d":
+			writeln(DispatcherMetadata.dClientBindings());
+		break;
+		case "ts":
+			writeln(DispatcherMetadata.typescriptBindings());
+		break;
+		case "js":
+			writeln(DispatcherMetadata.javascriptBindings());
+		break;
+		default:
+			throw new Exception("unknown language for binding " ~ arg);
+	}
+}
+
 /*
-Copyright: Adam D. Ruppe, 2008 - 2023
+Copyright: Adam D. Ruppe, 2008 - 2026
 License:   [http://www.boost.org/LICENSE_1_0.txt|Boost License 1.0].
 Authors: Adam D. Ruppe
 
-	Copyright Adam D. Ruppe 2008 - 2023.
+	Copyright Adam D. Ruppe 2008 - 2026.
 Distributed under the Boost Software License, Version 1.0.
    (See accompanying file LICENSE_1_0.txt or copy at
 	http://www.boost.org/LICENSE_1_0.txt)

@@ -234,6 +234,14 @@ class WebTemplateRenderer {
 	}
 
 	/++
+		History:
+			Added October 4, 2026
+	+/
+	void populateCustomElements(CustomElementExpander cee) {
+		loader.populateCustomElements(cee);
+	}
+
+	/++
 		Adds the default functions to the context. You can override this to add additional default functions (or static data) to the context objects.
 	+/
 	void addDefaultFunctions(var context) {
@@ -554,6 +562,17 @@ interface TemplateLoader {
 	string loadTemplateHtml(string name);
 
 	/++
+		This populates custom elements that can be used by your template. It is acceptable
+		for you to do nothing in this function if you use no custom elements, but the
+		typical implementation is to loop through a directory and load runtime custom elements
+		from the html files inside.
+
+		History:
+			Added October 4, 2026
+	+/
+	void populateCustomElements(CustomElementExpander cee);
+
+	/++
 		Returns a loader for files in the given directory.
 	+/
 	static TemplateLoader forDirectory(string directoryName) {
@@ -564,6 +583,15 @@ interface TemplateLoader {
 			string loadTemplateHtml(string name) {
 				import std.file;
 				return readText(directoryName ~ name);
+			}
+
+			void populateCustomElements(CustomElementExpander cee) {
+				import std.file;
+				string ceDir = directoryName ~ "custom-elements/";
+				if(exists(ceDir))
+				foreach(fileName; dirEntries(ceDir, "*.html", SpanMode.depth)) {
+					cee.registerCustomElement(new RuntimeCustomElement(Html(readText(fileName)), fileName));
+				}
 			}
 		};
 	}
@@ -596,6 +624,7 @@ Document renderTemplate(string templateName, var context = var.emptyObject, var 
 unittest {
 	// for the unittest, we want to inject a loader that uses plain strings instead of files.
 	auto testLoader = new class TemplateLoader {
+		void populateCustomElements(CustomElementExpander cee) {}
 		string loadTemplateHtml(string name) {
 			switch(name) {
 				case "skeleton":
@@ -733,7 +762,7 @@ struct meta {
 	Can be used as a return value from one of your own methods when rendering websites with [WebPresenterWithTemplateSupport].
 +/
 struct RenderTemplate {
-	this(string name, var context = var.emptyObject, var skeletonContext = var.emptyObject, string skeletonName = null) {
+	this(string name, var context = var.emptyObject, var skeletonContext = var.init, string skeletonName = null) {
 		this.name = name;
 		this.context = context;
 		this.skeletonContext = skeletonContext;
@@ -756,15 +785,27 @@ struct RenderTemplate {
 template WebPresenterWithTemplateSupport(CTRP) {
 	import arsd.cgi;
 	class WebPresenterWithTemplateSupport : WebPresenter!(CTRP) {
-		override Element htmlContainer() {
+		/++
+			Gives you a chance to provide variables to the skeleton file. It passes a cgi object for the request, but note this is not available for generic presentations and you will get `null`.
+		+/
+		var defaultSkeletonContext(Cgi cgiMayBeNull) {
+			return var.emptyObject;
+		}
+		override Element htmlContainer(Cgi cgi) {
 			try {
-				auto skeleton = renderTemplate("generic.html", var.emptyObject, var.emptyObject, "skeleton.html", templateLoader());
+				auto skeleton = renderTemplate("generic.html", var.emptyObject, defaultSkeletonContext(cgi), "skeleton.html", templateLoader());
 				return skeleton.requireSelector("main");
 			} catch(Exception e) {
 				auto document = new Document("<html><body><p>generic.html trouble: <span id=\"ghe\"></span></p> <main></main></body></html>");
 				document.requireSelector("#ghe").textContent = e.msg;
 				return document.requireSelector("main");
 			}
+		}
+
+		override void populateCustomElements(CustomElementExpander cee) {
+			super.populateCustomElements(cee);
+			WebTemplateRenderer renderer = this.webTemplateRenderer();
+			renderer.populateCustomElements(cee);
 		}
 
 		static struct Meta {
@@ -827,15 +868,19 @@ template WebPresenterWithTemplateSupport(CTRP) {
 
 			auto renderer = this.webTemplateRenderer();
 
+			if(ret.skeletonContext is var.init)
+				ret.skeletonContext = defaultSkeletonContext(cgi);
+
 			auto skeleton = renderer.renderTemplate(ret.name, ret.context, ret.skeletonContext, ret.skeletonName);
 			cgi.setResponseContentType("text/html; charset=utf8");
 			cgi.gzipResponse = true;
+			getCustomElementExpander().apply(skeleton);
 			cgi.write(skeleton.toString(), true);
 		}
 
 		void presentSuccessfulReturnAsHtml(T)(Cgi cgi, T ret, Meta meta) {
 			if(meta.templateName.length) {
-				var sobj = var.emptyObject;
+				var sobj = defaultSkeletonContext(cgi);
 
 				var obj = var.emptyObject;
 
