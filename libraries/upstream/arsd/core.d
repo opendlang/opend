@@ -26,6 +26,8 @@
 +/
 module arsd.core;
 
+// FIXME: can i use the UnregisterToken as the callback GC root? make its dtor cancel the event and we should be reasonably sure there's a reference safe somewhere but idk for sure. could also do a double linked list of them amongst each other too
+
 /+
 	Intended to be Supported OSes:
 		* Windows (at least Vista, MAYBE XP)
@@ -171,6 +173,10 @@ else
 
 import core.time;
 
+public alias minutes = core.time.minutes;
+public alias seconds = core.time.seconds;
+public alias msecs   = core.time.msecs;
+
 version(OSXCocoa) {
 	version(ArsdNoCocoa)
 		enum bool UseCocoa = false;
@@ -203,6 +209,7 @@ version(Emscripten)  {
 	import core.sys.windows.winnls;
 	import core.sys.windows.winuser;
 	import core.sys.windows.winsock2;
+	import core.sys.windows.wincon;
 
 	pragma(lib, "user32");
 	pragma(lib, "ws2_32");
@@ -239,16 +246,18 @@ version(Emscripten)  {
 	// THIS FILE DOESN'T ACTUALLY EXIST, WE NEED TO MAKE IT
 	import core.sys.openbsd.sys.event;
 } else version(OSX) {
+	version=Arsd_core_kqueue;
 	version(ArsdNoCocoa) {
-		version=Arsd_core_kqueue;
 	} else {
 		version=Arsd_core_dispatch;
 	}
 
 	import core.sys.darwin.sys.event;
 } else version(iOS) {
+	// NOT ACTUALLY TESTED
+	version=Arsd_core_kqueue;
+
 	version(ArsdNoCocoa) {
-		version=Arsd_core_kqueue;
 	} else {
 		version=Arsd_core_dispatch;
 	}
@@ -285,6 +294,8 @@ version(Posix) {
 	import core.sys.posix.netinet.in_;
 	}
 }
+
+package(arsd) __gshared bool arsdCoreSignalHandlersInstalled;
 
 // FIXME: the exceptions should actually give some explanatory text too (at least sometimes)
 
@@ -1707,6 +1718,46 @@ unittest {
 	assert(a > (a / 2).quotient);
 }
 
+/++
+
++/
+struct Optional(T) {
+	private T value_;
+	private bool hasValue_;
+
+	///
+	public T value() inout {
+		assert(hasValue);
+		return value_;
+	}
+	///
+	public bool hasValue() const {
+		return hasValue_;
+	}
+
+	///
+	public void clear() {
+		value_ = T.init;
+		hasValue_ = false;
+	}
+
+	///
+	public @implicit this(T value) {
+		this.opAssign(value);
+	}
+
+	///
+	public void opAssign(T rhs) {
+		this.hasValue_ = true;
+		this.value_ = value;
+	}
+
+	///
+	public bool opCast(R : bool)() const {
+		return hasValue_;
+	}
+}
+
 // package
 alias extern(C) int function(scope const void*, scope const void*) @system Comparator;
 
@@ -1898,7 +1949,7 @@ struct OwnedClass(Class) {
 // might move RecyclableMemory here
 
 version(Posix)
-package(arsd) void makeNonBlocking(int fd) {
+/*package(arsd)*/ void makeNonBlocking(int fd) {
 	import core.sys.posix.fcntl;
 	auto flags = fcntl(fd, F_GETFL, 0);
 	if(flags == -1)
@@ -2298,6 +2349,8 @@ struct IntToStringArgs {
 		return args;
 	}
 
+	// FIXME: withPostPadding
+
 	IntToStringArgs withRadix(int radix, char ten = 'a') {
 		IntToStringArgs args = this;
 		args.radix = cast(ubyte) radix;
@@ -2335,6 +2388,8 @@ struct FloatToStringArgs {
 		return args;
 	}
 
+	// FIXME: withPostPadding
+
 	FloatToStringArgs withGroupSeparator(int groupSize, char separator = '_') {
 		FloatToStringArgs args = this;
 		args.groupSize = cast(ubyte) groupSize;
@@ -2357,6 +2412,14 @@ struct FloatToStringArgs {
 		return args;
 	}
 }
+
+/+
+struct StringFormattingArgs {
+	// FIXME withPadding
+	// FIXME withPostPadding
+	// FIXME withCentering?
+}
++/
 
 // the buffer should be at least 32 bytes long, maybe more with other args
 char[] floatToString(double value, char[] buffer, FloatToStringArgs args = FloatToStringArgs.init) {
@@ -2906,6 +2969,20 @@ public auto toDelegate(T)(T t) {
 	assert(dg(5) == 5); // and forwards the args correctly
 }
 
+@system unittest {
+	int function(ref int) fn;
+	fn = (a) { return a++; };
+
+	int delegate(ref int) dg = toDelegate(fn);
+
+	assert(dg.ptr is fn); // it stores the original function as the context pointer
+	assert(dg.funcptr !is fn); // which is called through a lil trampoline
+	int a = 5;
+	assert(dg(a) == 5); // and forwards the args correctly
+	assert(a == 6); // and confirm ref worked too
+}
+
+
 /++
 	This populates a struct from a list of values (or other expressions, but it only looks at the values) based on types of the members, with one exception: `bool` members.. maybe.
 
@@ -2947,6 +3024,12 @@ public auto toDelegate(T)(T t) {
 	---
 
 	The benefit of this over constructing the struct directly is that the arguments can be reordered or missing. Its value is diminished with named arguments in the language.
+
+	See_Also:
+		Steven Schveighoffer's "blueprint" concept from dconf online 2022: https://dconf.org/2022/online/#steves
+
+	History:
+		Added March 22, 2023
 +/
 template populateFromUdas(Struct, UDAs...) {
 	enum Struct populateFromUdas = () {
@@ -3848,8 +3931,19 @@ enum ThreadToRunIn {
 /++
 	Initializes the arsd core event loop and creates its worker threads. You don't actually have to call this, since the first use of an arsd.core function that requires it will call it implicitly, but calling it yourself gives you a chance to control the configuration more explicitly if you want to.
 +/
-void arsd_core_init(int numberOfWorkers = 0) {
+void arsd_core_init(int numberOfWorkers = 0, int maxNumberOfHelpers = 0) {
+	getThisThreadEventLoop(EventLoopType.Ui);
+	CoreWorkerThread.setup(numberOfWorkers, maxNumberOfHelpers);
+}
 
+/++
+
++/
+int arsd_core_run() {
+	if(auto ret = getThisThreadEventLoop(EventLoopType.Ui).run())
+		return ret.value;
+	getThisThreadEventLoop().exitApplication; // to ensure the workers are all closed
+	return 0;
 }
 
 version(Windows)
@@ -3868,22 +3962,122 @@ class PosixFdReader_ex {
 +/
 interface ICoreEventLoop {
 	/++
-		Runs the event loop for this thread until the `until` delegate returns `true`.
+		Runs the event loop for this thread until the `until` delegate returns `true` or until the event loop reports it would hang with no work to do.
+
+		Returns:
+			An `int` if exiting the application was requested. If so, you should return [ICoreEventLoop.exitCodeRequested] from `main`. Write it like:
+
+			---
+			if(auto ret = getThisThreadEventLoop().run())
+				return ret.value;
+			---
 	+/
-	final void run(scope bool delegate() until) {
+	final Optional!int run(scope bool delegate() until = null) {
 		exitApplicationRequested = false;
-		while(!exitApplicationRequested && !until()) {
-			runOnce();
+		exitCodeRequested_ = 0;
+
+		try
+		while(!exitApplicationRequested && (until is null || !until())) {
+			RunOnceResult ror = runOnce();
+			if(ror.result == RunOnceResult.Possibilities.NoWorkToDo) {
+				if(until is null)
+					exitApplication();
+				break;
+			}
 		}
+		catch(Throwable t) {
+			exitApplication(1);
+			clearThisThreadQueue();
+			throw t;
+		}
+
+		if(exitApplicationRequested)
+			clearThisThreadQueue(); // the cancellations might queue some cleanup work
+		// writeln("exiting loop ", (cast(CoreEventLoopImplementation)(this)).eventLoopType);
+
+		if(exitApplicationRequested)
+			return Optional!int(exitCodeRequested);
+		else
+			return Optional!int.init;
 	}
 
-	package static int function() getTimeout;
+	/// ditto
+	final static int exitCodeRequested() {
+		return exitCodeRequested_;
+	}
+
+	/++
+		Runs the given function on the next run through the event loop. The event loop will be woken up asap if currently asleep.
+
+		History:
+			Added October 2, 2026
+	+/
+	void onNextTick(void delegate() dg);
+
+	/// ditto
+	final void onNextTick(void function() fn) {
+		onNextTick(toDelegate(fn));
+	}
+
+	protected void clearThisThreadQueue();
+
+	/++
+		Commands the loop to wake up and start another round.
+	+/
+	void wake();
+
+	void setSdpyTimeout(int function() fn);
 	private __gshared bool exitApplicationRequested;
+	private __gshared int exitCodeRequested_;
 
-	final static void exitApplication() {
+	/++
+		Requests the application exit as soon as progress in an orderly fashion by finishing immediate work-in-progress and cancelling the rest.
+
+		If you pass a finite time to `forceTerminationAfter`, it will forcibly kill the application after that time if it has not yet exited.
+	+/
+	final static void exitApplication(int code = 0, Duration forceTerminationAfter = Duration.max, string file = __FILE__, size_t line = __LINE__) {
+		// writeln("EXIT ", file, " ", line);
+
+		enum minimumForceTime = 5.msecs;
+		if(forceTerminationAfter != Duration.max) {
+			if(forceTerminationAfter < minimumForceTime)
+				forceTerminationAfter = minimumForceTime;
+			auto watchdogThread = new Thread(() {
+				import core.stdc.stdlib;
+				exit(-9);
+				assert(0);
+			});
+			watchdogThread.isDaemon = true;
+			watchdogThread.start();
+		}
+
+		if(exitApplicationRequested)
+			return;
 		exitApplicationRequested = true;
-		// FIXME: wake up all the threads
+		exitCodeRequested_ = code;
+
+		// uninstall the SIGINT handler so if exit hangs, the user can press ctrl+c again to force exit more easily
+		version(Posix) {
+			signal(SIGINT, SIG_DFL);
+			signal(SIGTERM, SIG_DFL);
+			signal(SIGHUP, SIG_DFL);
+		} else version(Windows) {
+			SetConsoleCtrlHandler(&CoreEventLoopImplementation.ctrlCHandler, false);
+		}
+
+		CoreWorkerThread.cancelAll();
+		if(!cast(CoreWorkerThread) Thread.getThis()) {
+			auto el = getThisThreadEventLoopImplementation();
+			el.onNextTick(&el.cancelAllTasks);
+			//writeln("cancelAllTasks ", el.eventLoopType);
+			el.wake();
+		}
+
+		version(Windows)
+			PostQuitMessage(code);
+		// Thread.sleep(5.seconds);
 	}
+
 
 	/++
 		Returns details from a call to [runOnce]. Use the named methods here for details, or it can be used in a `while` loop directly thanks to its `opCast` automatic conversion to `bool`.
@@ -3894,7 +4088,7 @@ interface ICoreEventLoop {
 	static struct RunOnceResult {
 		enum Possibilities {
 			CarryOn,
-			LocalExit,
+			NoWorkToDo,
 			GlobalExit,
 			Interrupted
 
@@ -3944,27 +4138,25 @@ interface ICoreEventLoop {
 		Adds a delegate to be called on each loop iteration, called based on the `timingFlags`.
 
 
-		The order in which the delegates are called is undefined and may change with each iteration of the loop. Additionally, when and how many times a loop iterates is undefined; multiple events might be handled by each iteration, or sometimes, nothing will be handled and it woke up spuriously. Your delegates need to be ok with all of this.
+		The order in which the delegates are called is undefined and may change with each iteration of the loop. Additionally, when and how many times a loop iterates is undefined; multiple events might be handled by each iteration, or sometimes, nothing will be handled and it woke up spuriously. Your delegates need to be ok with all of this and should run as quickly as possible, and you should add as few delegates as possible.
+
+		It is an assert fail to add the same delegate to the loop more than once.
+
+		The delegate must return `true` if it did any actual work, and `false` if it did not. Returning true will trigger an immediate next run of the loop, so do NOT return true if you didn't actually do anything as you don't want to spin cpu unnecessarily.
+
+		The order in which your delegates are run relative to each other may change without notice, but relative to the main loop, they are run before user mode timers, OS events, and queued callbacks.
 
 		Parameters:
 			dg = the delegate to call
-			timingFlags =
-				0: never actually run the function; it can assert error if you pass this
-				1: run before each loop OS wait call
-				2: run after each loop OS wait call
-				3: run both before and after each OS wait call
-				4: single shot? NOT IMPLEMENTED
-				8: no-coalesce? NOT IMPLEMENTED (if after was just run, it will skip the before loops unless this flag is set)
-
-		FIXME: it should return a handle you can use to unregister it
 	+/
-	UnregisterToken addDelegateOnLoopIteration(void delegate() dg, uint timingFlags);
+	UnregisterToken addDelegateOnLoopIteration(bool delegate() dg);
 
-	final UnregisterToken addDelegateOnLoopIteration(void function() dg, uint timingFlags) {
-		if(timingFlags == 0)
-			assert(0, "would never run");
-		return addDelegateOnLoopIteration(toDelegate(dg), timingFlags);
+	final UnregisterToken addDelegateOnLoopIteration(bool function() dg) {
+		return addDelegateOnLoopIteration(toDelegate(dg));
 	}
+
+	void addAnchor(Object name);
+	void removeAnchor(Object name);
 
 	// to send messages between threads, i'll queue up a function that just call dispatchMessage. can embed the arg inside the callback helper prolly.
 	// tho i might prefer to actually do messages w/ run payloads so it is easier to deduplicate i can still dedupe by insepcting the call args so idk
@@ -3975,7 +4167,7 @@ interface ICoreEventLoop {
 			private CoreEventLoopImplementation impl;
 			private int fd = -1;
 			private CallbackHelper cb;
-			private void delegate() dg;
+			private bool delegate() dg;
 
 			/++
 				Unregisters the file descriptor from the event loop and releases the reference to the callback held by the event loop (which will probably free it).
@@ -3986,69 +4178,159 @@ interface ICoreEventLoop {
 				assert(impl !is null, "Cannot reuse unregister token");
 
 				if(dg !is null)
-					impl.unregisterDg(dg);
+					impl.unregisterLoopIterationDelegate(dg);
 
+				unsubscribe();
+
+				if(cb)
+					cb.release();
+				impl.subtractRegisteredItem(fd);
+				this = typeof(this).init;
+			}
+
+			/++
+				History:
+					Added October 24, 2026
+			+/
+			void subscribeToEvents(bool readable, bool writable, bool recurring, CallbackHelper cb) {
 				version(Arsd_core_epoll) {
-					if(fd != -1)
-						impl.unregisterFd(fd);
-				} else version(Arsd_core_dispatch) {
-					throw new NotYetImplementedException();
+					import core.sys.linux.epoll;
+					epoll_event event;
+					if(this.cb)
+						this.cb.release();
+					this.cb = cb;
+					event.data.ptr = cast(void*) cb;
+					// EPOLLEXCLUSIVE can only be used on add, then it disables mod. so joy. that should be used on the multi-thread events but not here
+					// i'll have to find it later tbh
+					event.events = EPOLLERR;// | EPOLLEXCLUSIVE;
+					if(readable)
+						event.events |= EPOLLIN;
+					if(writable)
+						event.events |= EPOLLOUT;
+					if(!recurring)
+						event.events |= EPOLLONESHOT;
+
+					if(epoll_ctl(impl.epollfd, EPOLL_CTL_MOD, fd, &event) == -1)
+						throw new ErrnoApiException("epoll_ctl", errno);
+				}
+
+				version(Arsd_core_dispatch) {
+					if(impl.eventLoopType == EventLoopType.Ui) {
+						if(readable) {
+							// FIXME: i need to store in the callback if it is supposed to be recurring
+							// since rn it dispatch_source_cancel's in there immediately to pretend it one off
+							auto input_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, dispatch_get_main_queue());
+							dispatch_source_set_event_handler(input_src, recurring ? cb.asObjcBlockWithRecurringBehavior : cb.asObjcBlockWithAutoCancel(&cb.readDispatchSource));
+							dispatch_activate(input_src);
+							//dispatch_resume(input_src);
+
+							if(cb.readDispatchSource) {
+								dispatch_source_cancel(cb.readDispatchSource);
+								dispatch_release(cb.readDispatchSource);
+							}
+
+							cb.readDispatchSource = input_src;
+						}
+
+						if(writable) {
+							auto input_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, fd, 0, dispatch_get_main_queue());
+							dispatch_source_set_event_handler(input_src, cb.asObjcBlockWithAutoCancel(&cb.writeDispatchSource));
+							dispatch_activate(input_src);
+							//dispatch_resume(input_src);
+
+							if(cb.writeDispatchSource) {
+								dispatch_source_cancel(cb.writeDispatchSource);
+								dispatch_release(cb.writeDispatchSource);
+							}
+
+							cb.writeDispatchSource = input_src;
+						}
+
+						/+
+						, CallbackHelper cb) {
+							// dispatch_source_set_cancel_handler(input_src,  ^{ close(my_file); });
+						+/
+						return;
+					}
+				}
+
+				version(Arsd_core_kqueue) {
+					kevent_t ev;
+
+					short events;
+					if(readable)
+						events |= EVFILT_READ;
+					if(writable)
+						events |= EVFILT_WRITE;
+
+					EV_SET(&ev, fd, events, EV_ADD | EV_ENABLE | (recurring ? 0 : EV_ONESHOT), 0, 0, cast(void*) cb);
+
+					ErrnoEnforce!kevent(impl.kqueuefd, &ev, 1, null, 0, null);
+				}
+			}
+
+			void subscribeToEvents(bool readable, bool writable, bool recurring, void delegate() cb) {
+				return subscribeToEvents(readable, writable, recurring, new CallbackHelper(cb));
+			}
+
+			void unsubscribe() {
+				version(Arsd_core_epoll) {
+					import core.sys.linux.epoll;
+					if(fd != -1) {
+						epoll_event event;
+						if(epoll_ctl(impl.epollfd, EPOLL_CTL_DEL, fd, &event) == -1)
+							throw new ErrnoApiException("epoll_ctl", errno);
+					}
 				} else version(Arsd_core_kqueue) {
-					// intentionally blank - all registrations are one-shot there
+					version(Arsd_core_dispatch) {
+						if(cb && cb.readDispatchSource) {
+							dispatch_source_cancel(cb.readDispatchSource);
+							dispatch_release(cb.readDispatchSource);
+							cb.readDispatchSource = null;
+						}
+						if(cb && cb.writeDispatchSource) {
+							dispatch_source_cancel(cb.writeDispatchSource);
+							dispatch_release(cb.writeDispatchSource);
+							cb.writeDispatchSource = null;
+						}
+					}
+
+					// main kqueue intentionally blank - all registrations are one-shot there (.... not really tho...? FIXME)
 					// FIXME: actually it might not have gone off yet, in that case we do need to delete the filter
 				} else version(EmptyCoreEvent) {
 
 				}
 				else static assert(0);
+			}
 
-				if(cb)
-					cb.release();
-				this = typeof(this).init;
+			bool opCast(T:bool)() {
+				return impl !is null;
 			}
 		}
 
-		@mustuse
-		static struct RearmToken {
-			private bool readable;
-			private CoreEventLoopImplementation impl;
-			private int fd;
-			private CallbackHelper cb;
-			private uint flags;
-
-			/++
-				Calls [UnregisterToken.unregister]
-			+/
-			void unregister() {
-				assert(impl !is null, "cannot reuse rearm token after unregistering it");
-
-				version(Arsd_core_epoll) {
-					impl.unregisterFd(fd);
-				} else version(Arsd_core_dispatch) {
-					throw new NotYetImplementedException();
-				} else version(Arsd_core_kqueue) {
-					// intentionally blank - all registrations are one-shot there
-					// FIXME: actually it might not have gone off yet, in that case we do need to delete the filter
-				} else version(EmptyCoreEvent) {
-
-				} else static assert(0);
-
-				cb.release();
-				this = typeof(this).init;
-			}
-
-			/++
-				Rearms the event so you will get another callback next time it is ready.
-			+/
-			void rearm() {
-				assert(impl !is null, "cannot reuse rearm token after unregistering it");
-				impl.rearmFd(this);
-			}
+		// FIXME: audit all of these and see if they should use EPOLLEXCLUSIVE instead
+		final UnregisterToken addCallbackOnFdReadable(int fd, CallbackHelper cb, string file = __FILE__, size_t line = __LINE__) {
+			auto token = registerFd(fd, file, line);
+			token.subscribeToEvents(true, false, true, cb);
+			return token;
 		}
 
-		UnregisterToken addCallbackOnFdReadable(int fd, CallbackHelper cb);
-		RearmToken addCallbackOnFdReadableOneShot(int fd, CallbackHelper cb);
-		RearmToken addCallbackOnFdWritableOneShot(int fd, CallbackHelper cb);
+		final UnregisterToken addCallbackOnFdReadable(int fd, void delegate() dg, string file = __FILE__, size_t line = __LINE__) {
+			return addCallbackOnFdReadable(fd, new CallbackHelper(dg), file, line);
+		}
+
+		final UnregisterToken registerFd(int fd, string file = __FILE__, size_t line = __LINE__) {
+			auto token = registerFd_Platform(fd);
+			addRegisteredItem(fd, file, line);
+			return token;
+		}
+
+		UnregisterToken registerFd_Platform(int fd);
 	}
+
+	protected int getRegisteredItemCount();
+	protected void addRegisteredItem(size_t ident, string file, size_t line);
+	protected void subtractRegisteredItem(size_t ident);
 
 	version(Windows) {
 		@mustuse
@@ -4056,7 +4338,7 @@ interface ICoreEventLoop {
 			private CoreEventLoopImplementation impl;
 			private HANDLE handle;
 			private CallbackHelper cb;
-			private void delegate() dg;
+			private bool delegate() dg;
 
 			/++
 				Unregisters the handle from the event loop and releases the reference to the callback held by the event loop (which will probably free it).
@@ -4067,7 +4349,7 @@ interface ICoreEventLoop {
 				assert(impl !is null, "Cannot reuse unregister token");
 
 				if(dg !is null)
-					impl.unregisterDg(dg);
+					impl.unregisterLoopIterationDelegate(dg);
 
 				if(handle)
 					impl.unregisterHandle(handle, cb);
@@ -4076,9 +4358,16 @@ interface ICoreEventLoop {
 					cb.release();
 				this = typeof(this).init;
 			}
+
+			bool opCast(T:bool)() {
+				return impl !is null;
+			}
 		}
 
 		UnregisterToken addCallbackOnHandleReady(HANDLE handle, CallbackHelper cb);
+		final UnregisterToken addCallbackOnHandleReady(HANDLE handle, void delegate() cb) {
+			return addCallbackOnHandleReady(handle, new CallbackHelper(cb));
+		}
 	}
 }
 
@@ -4086,10 +4375,33 @@ interface ICoreEventLoop {
 	Get the event loop associated with this thread
 +/
 ICoreEventLoop getThisThreadEventLoop(EventLoopType type = EventLoopType.AdHoc) {
-	static ICoreEventLoop loop;
-	if(loop is null)
-		loop = new CoreEventLoopImplementation();
+	return getThisThreadEventLoopImplementation(type);
+}
+
+private CoreEventLoopImplementation getThisThreadEventLoopImplementation(EventLoopType type = EventLoopType.AdHoc) {
+	static CoreEventLoopImplementation loop;
+	if(loop is null) {
+		if(type == EventLoopType.AdHoc && Thread.getThis.isMainThread)
+			type = EventLoopType.Ui; // assume the main thread is the ui thread if not otherwise specified
+		auto n = new CoreEventLoopImplementation(type);
+		if(type == EventLoopType.Ui) {
+			assert(uiThreadLoop is null);
+			uiThreadLoop = n;
+		}
+		loop = n;
+	}
 	return loop;
+}
+
+private __gshared CoreEventLoopImplementation uiThreadLoop;
+
+package void wakeUiThread() {
+	assert(uiThreadLoop);
+	uiThreadLoop.wake();
+}
+
+void markAsUiThread() {
+	getThisThreadEventLoop(EventLoopType.Ui);
 }
 
 /++
@@ -4097,27 +4409,21 @@ ICoreEventLoop getThisThreadEventLoop(EventLoopType type = EventLoopType.AdHoc) 
 +/
 package(arsd) enum EventLoopType {
 	/++
-		The event loop is being run temporarily and the thread doesn't promise to keep running it.
+		The event loop is being run temporarily and the thread doesn't promise to keep running it. It will infer to being a ui thread if called from the main thread and otherwise just be a generic temporary loop.
 	+/
 	AdHoc,
 	/++
-		The event loop struct has been instantiated at top level. Its destructor will run when the
-		function exits, which is only at the end of the entire block of work it is responsible for.
-
-		It must be in scope for the whole time the arsd event loop functions are expected to be used
-		(meaning it should generally be top-level in `main`)
-	+/
-	Explicit,
-	/++
-		A specialization of `Explicit`, so all the same rules apply there, but this is specifically the event loop coming from simpledisplay or minigui. It will run for the duration of the UI's existence.
+		The event loop running in the main thread to handle the ui.
 	+/
 	Ui,
 	/++
-		A special event loop specifically for threads that listen to the task runner queue and handle I/O events from running tasks. Typically, a task runner runs cooperatively multitasked coroutines (so they prefer not to block the whole thread).
+		A special event loop specifically for a long-standing pool of threads that listen to the task runner queue and handle I/O events from running tasks. Typically, a task runner runs cooperatively multitasked coroutines (so they prefer not to block the whole thread). It will accept new tasks when other tasks are on hold, and thus may be juggling several. Some tasks will migrate among threads in the pool.
 	+/
 	TaskRunner,
 	/++
-		A special event loop specifically for threads that listen to the helper function request queue. Helper functions are expected to run independently for a somewhat long time (them blocking the thread for some time is normal) and send a reply message back to the requester.
+		A special event loop specifically for threads that listen to the helper function request queue. Helper functions are expected to run independently for a somewhat long time (them blocking the thread for some time is normal) and send a reply message back to the requester. They only accept a single task at a time. HelperWorkers may be spun up and down on demand.
+
+		When a job is added to the helper worker queue and it isn't picked up after a timeout, a new thread is started to handle it. If a helper thread hasn't had a job for a while, it lets itself exit.
 	+/
 	HelperWorker
 }
@@ -4134,25 +4440,34 @@ package(arsd) enum EventLoopType {
 	Tasks are assigned to a worker thread and may share it with other tasks.
 +/
 
-/+
-private ThreadLocalGcRoots gcRoots;
 
-private struct ThreadLocalGcRoots {
-	// it actually would be kinda cool if i could tell the GC
-	// that only part of this array is actually used so it can skip
-	// scanning the rest. but meh.
-	const(void)*[] roots;
+private struct UserModeCallback {
+	// no need for a CallbackHelper because these are all kept in the user-mode queue,
+	// which is visible to the GC.
+	void delegate() dg;
 
-	void* add(const(void)* what) {
-		roots ~= what;
-		return &roots[$-1];
+	void call() {
+		dg();
 	}
 }
-+/
 
 // the GC may not be able to see this! remember, it can be hidden inside kernel buffers
-package(arsd) class CallbackHelper {
+package(arsd) /*private*/ class CallbackHelper { // still in use directly by arsd.cgi rn
 	import core.memory;
+
+	version(Arsd_core_dispatch) {
+		dispatch_source_t readDispatchSource;
+		dispatch_source_t writeDispatchSource;
+	}
+
+	version(Windows)
+	void callAfterBeingQueuedFromThreadpoolWait() {
+		call();
+
+		// keep it until it is explicitly unregistered
+		if(this.threadpoolWait && this.threadpoolWaitingOnHandle)
+			SetThreadpoolWait(this.threadpoolWait, this.threadpoolWaitingOnHandle, null);
+	}
 
 	void call() {
 		if(callback)
@@ -4160,7 +4475,10 @@ package(arsd) class CallbackHelper {
 	}
 
 	void delegate() callback;
-	void*[3] argsStore;
+
+	void* systemIdent; // OVERLAPPED*, kqueue's ident, linux fd, event handle on other windows thing. may be set by us or them.
+	size_t platformSpecificData; // anything extra it might provide
+	int eventFlags; // coming from the OS, interpretation depends on what exactly it is
 
 	void addref() {
 		version(HasThread)
@@ -4172,11 +4490,18 @@ package(arsd) class CallbackHelper {
 		if(atomicOp!"-="(refcount, 1) <= 0) {
 			if(flags & 1)
 				GC.removeRoot(cast(void*) this);
+			version(Windows)
+			if(threadpoolWait) {
+				CloseThreadpoolWait(threadpoolWait);
+				threadpoolWait = null;
+			}
 		}
 	}
 
 	private shared(int) refcount;
 	private uint flags;
+
+	private CoreEventLoopImplementation targetLoop;
 
 	this(void function() callback) {
 		this( () { callback(); } );
@@ -4192,6 +4517,90 @@ package(arsd) class CallbackHelper {
 		this.addref();
 		this.callback = callback;
 	}
+
+	version(Windows) {
+		PTP_WAIT threadpoolWait;
+		HANDLE threadpoolWaitingOnHandle;
+	}
+
+	version(Arsd_core_dispatch) {
+		ObjCBlock!()* objcBlock;
+
+		ObjCBlock!()* asObjcBlockWithRecurringBehavior() {
+			objcBlock = block(() {
+				try
+					this.call();
+				catch(Throwable t)
+					writeln(t.toString());
+
+				//writeln("post");
+				// it posts an event to wake the main loop, giving some waitForCompletion things a chance to see it
+				NSApp.postEvent(
+					NSEvent.otherEventWithType(
+						NSEventType.applicationDefined,
+						NSMakePoint(0, 0),
+						cast(NSEventModifierFlags) 0,
+						1.0, // FIXME: timestamp
+						0,
+						null,
+						0,
+						0,
+						0
+					),
+					false
+				);
+			});
+
+			return objcBlock;
+		}
+
+		ObjCBlock!()* asObjcBlockWithAutoCancel(dispatch_source_t* cancelWhat) {
+				objcBlock = block(() {
+					if(*cancelWhat) {
+						dispatch_source_cancel(*cancelWhat);
+						dispatch_release(*cancelWhat);
+						*cancelWhat = null;
+					}
+
+					try
+						this.call();
+					catch(Throwable t)
+						writeln(t.toString());
+
+					//writeln("post");
+					// it posts an event to wake the main loop, giving some waitForCompletion things a chance to see it
+					NSApp.postEvent(
+						NSEvent.otherEventWithType(
+							NSEventType.applicationDefined,
+							NSMakePoint(0, 0),
+							cast(NSEventModifierFlags) 0,
+							1.0, // FIXME: timestamp
+							0,
+							null,
+							0,
+							0,
+							0
+						),
+						false
+					);
+				});
+
+
+			return objcBlock;
+		}
+	}
+}
+
+version(Windows) {
+	private struct TP_WAIT;
+	private alias PTP_WAIT = TP_WAIT*;
+	private alias void* PTP_CALLBACK_INSTANCE;
+	private alias DWORD TP_WAIT_RESULT;
+	extern(Windows)
+	private alias void function(PTP_CALLBACK_INSTANCE, PVOID, PTP_WAIT, TP_WAIT_RESULT) PTP_WAIT_CALLBACK;
+	private extern(Windows) PTP_WAIT CreateThreadpoolWait(PTP_WAIT_CALLBACK, void*, void*);
+	private extern(Windows) void CloseThreadpoolWait(PTP_WAIT);
+	private extern(Windows) void SetThreadpoolWait(PTP_WAIT, HANDLE, PFILETIME);
 }
 
 inout(char)[] trimSlashesRight(inout(char)[] txt) {
@@ -5337,7 +5746,7 @@ else
 /++
 	Represents a generic async, waitable request.
 +/
-class AsyncOperationRequest {
+class AsyncOperationRequest : Future!AsyncOperationResponse {
 	/++
 		Actually issues the request, starting the operation.
 	+/
@@ -5353,22 +5762,26 @@ class AsyncOperationRequest {
 
 	/++
 		Returns `true` if the operation has been completed. It may be completed successfully, cancelled, or have errored out - to check this, call [waitForCompletion] and check the members on the response object.
+
+		If `isComplete` returns `true`, [waitForCompletion] will immediately return the result object.
 	+/
 	abstract bool isComplete();
 	/++
-		Waits until the request has completed - successfully or otherwise - and returns the response object. It will run an ad-hoc event loop that may call other callbacks while waiting.
+		Waits until the request has completed - successfully or otherwise - and returns the response object. It has four possibilities:
+
+		$(LIST
+			* If the operation is already done, `waitForCompletion` immediately returns the cached result
+			* If you are running inside a [SchedulableTask], it will put the task on hold and schedule it to resume when the operation is complete.
+			* If you are not running an event loop, it will run an ad-hoc event loop until this operation succeeds. Other callbacks may happen while waiting.
+			* Otherwise, if you are already in an event loop, it will throw an `AssertError`, since you cannot run an ad-hoc loop inside another loop.
+		)
 
 		The response object may be embedded in the request object - do not reuse the request until you are finished with the response and do not keep the response around longer than you keep the request.
 
 
 		Note to implementers: all subclasses should override this and return their specific response object. You can use the top-level `waitForFirstToCompleteByIndex` function with a single-element static array to help with the implementation.
 	+/
-	abstract AsyncOperationResponse waitForCompletion();
-
-	/++
-
-	+/
-	// abstract void repeat();
+	override abstract AsyncOperationResponse waitForCompletion();
 }
 
 /++
@@ -5607,6 +6020,7 @@ version(HasFile) class AbstractFile {
 			int flags;
 
 			// FIXME does mac not have cloexec for real or is this just a druntime problem?????
+			// looks like macintrash 11 is supposed to have it. and so should freebsd. i think druntime just missing them
 			version(Arsd_core_has_cloexec) {
 				flags = O_CLOEXEC;
 			} else {
@@ -5698,13 +6112,27 @@ version(HasFile) class AbstractFile {
 		}
 	}
 
+	/++
+		Returns true if [close] has already been called on it.
+
+		History:
+			Added October 20, 2026
+	+/
+	bool isClosed() {
+		version(Windows) {
+			return handle is null;
+		} else version(Posix) {
+			return handle == -1;
+		}
+	}
+
 	NativeFileHandle nativeHandle() {
 		return this.handle;
 	}
 }
 
 /++
-
+	NOT IMPLEMENTED
 +/
 version(HasFile) class File : AbstractFile {
 
@@ -5756,10 +6184,26 @@ version(HasFile) class AsyncFile : AbstractFile {
 	this(FilePath filename, OpenMode mode = OpenMode.readOnly, RequirePreexisting require = RequirePreexisting.no, uint specialFlags = 0, uint permissionMask = 0) {
 		// FIXME: implement permissionMask
 		super(true, filename, mode, require, specialFlags);
+
+		version(Posix) {
+			eventRegistration = getThisThreadEventLoop().registerFd(this.handle);
+		}
 	}
 
 	package(arsd) this(NativeFileHandle adoptPreSetup) {
 		super(adoptPreSetup);
+
+		version(Posix) {
+			eventRegistration = getThisThreadEventLoop().registerFd(this.handle);
+		}
+	}
+
+	override void close() {
+		version(Posix) {
+			if(eventRegistration)
+				eventRegistration.unregister();
+		}
+		super.close();
 	}
 
 	///
@@ -5771,6 +6215,9 @@ version(HasFile) class AsyncFile : AbstractFile {
 	AsyncWriteRequest write(const(void)[] buffer, long offset = 0) {
 		return new AsyncWriteRequest(this, cast(ubyte[]) buffer, offset);
 	}
+
+	version(Posix)
+	ICoreEventLoop.UnregisterToken eventRegistration;
 
 }
 else class AsyncFile {
@@ -5992,6 +6439,8 @@ class NamedPipe : AsyncFile {
 	A named pipe ready to accept connections.
 
 	A Windows named pipe is an IPC mechanism usable on local machines or across a Windows network.
+
+	NOT IMPLEMENTED
 +/
 version(Windows)
 class NamedPipeServer {
@@ -6111,7 +6560,7 @@ package(arsd) struct CleanupQueue {
 		// FIXME: set overflowed
 	}
 
-	void process() {
+	private void process() {
 		const tail = this.tail;
 
 		while(tail != head) {
@@ -6140,6 +6589,114 @@ package(arsd) __gshared CleanupQueue cleanupQueue;
 
 
 
+package(arsd) struct MinHeap(T) {
+	private void swap(ref T a, ref T b) {
+		T c = a;
+		a = b;
+		b = c;
+	}
+
+	private T[] buffer;
+	private int pos;
+
+	size_t length() const {
+		return pos;
+	}
+
+	@property bool empty() const {
+		return pos == 0;
+	}
+
+	/++
+	+/
+	void add(T value) {
+		if(pos >= buffer.length) {
+			if(buffer.length == 0)
+				buffer.length = 16;
+			else
+				buffer.length *= 2;
+		}
+		size_t i = pos;
+		buffer[pos++] = value;
+
+		while(i > 0) {
+			size_t parent = (i - 1) / 2;
+
+			if(!(buffer[i] < buffer[parent]))
+				break;
+
+			swap(buffer[i], buffer[parent]);
+			i = parent;
+		}
+	}
+
+	/++
+	+/
+	inout(T) peek() inout {
+		assert(!empty);
+		return buffer[0];
+	}
+
+	/++
+	+/
+	T getAndRemoveNext() {
+		assert(!empty);
+
+		T result = buffer[0];
+		swap(buffer[0], buffer[pos - 1]);
+		pos--;
+
+		if(empty)
+			return result;
+
+		size_t i = 0;
+
+		while(i < pos / 2) {
+			size_t left = 2 * i + 1;
+			size_t right = left + 1;
+			size_t smallest = left;
+
+			if(right < pos && buffer[right] < buffer[left])
+				smallest = right;
+
+			if(!(buffer[smallest] < buffer[i]))
+				break;
+
+			swap(buffer[i], buffer[smallest]);
+			i = smallest;
+		}
+
+		return result;
+	}
+}
+
+unittest {
+	MinHeap!int heap;
+	heap.add(8);
+	heap.add(5);
+	heap.add(6);
+	heap.add(10);
+	heap.add(5);
+	assert(heap.peek() == 5);
+	heap.add(4);
+	heap.add(9);
+
+	assert(heap.length() == 7);
+	assert(heap.peek() == 4);
+	assert(heap.getAndRemoveNext() == 4);
+	assert(heap.getAndRemoveNext() == 5);
+	assert(heap.getAndRemoveNext() == 5);
+	assert(heap.getAndRemoveNext() == 6);
+	assert(heap.getAndRemoveNext() == 8);
+	heap.add(5);
+	assert(heap.getAndRemoveNext() == 5);
+	assert(heap.getAndRemoveNext() == 9);
+	assert(heap.getAndRemoveNext() == 10);
+	assert(heap.empty());
+}
+
+
+
 
 /++
 	A timer that will trigger your function on a given interval.
@@ -6149,7 +6706,7 @@ package(arsd) __gshared CleanupQueue cleanupQueue;
 	to fire on the interval until it is destroyed.
 
 	---
-	auto timer = new Timer(50, { it happened!; });
+	auto timer = new OperatingSystemTimer(50, { it happened!; });
 	timer.destroy();
 	---
 
@@ -6164,16 +6721,19 @@ package(arsd) __gshared CleanupQueue cleanupQueue;
 
 		Originally part of arsd.simpledisplay, this code was integrated into
 		arsd.core on May 26, 2024 (committed on June 10).
+
+		Its name was changed from `Timer` to `OperatingSystemTimer` on October 27, 2026
+		to distinguish itself form [UserModeTimer].
 +/
 version(HasTimer)
-class Timer {
+class OperatingSystemTimer {
 	// FIXME: absolute time vs relative time
 	// FIXME: real time?
 
 	// FIXME: I might add overloads for ones that take a count of
 	// how many elapsed since last time (on Windows, it will divide
 	// the ticks thing given, on Linux it is just available) and
-	// maybe one that takes an instance of the Timer itself too
+	// maybe one that takes an instance of the OperatingSystemTimer itself too
 
 
 	/++
@@ -6216,7 +6776,7 @@ class Timer {
 
 	/++
 	+/
-	void changeTime(int intervalInMilliseconds, bool repeats) {
+	void changeTime(int intervalInMilliseconds, bool repeats = true) {
 		this.intervalInMilliseconds = intervalInMilliseconds;
 		this.repeats = repeats;
 		changeTimeInternal(intervalInMilliseconds, repeats);
@@ -6241,7 +6801,7 @@ class Timer {
 		} else version(Arsd_core_kqueue) {
 			// FIXME
 
-			auto el = cast(CoreEventLoopImplementation) getThisThreadEventLoop();
+			auto el = getThisThreadEventLoopImplementation();
 
 			kevent_t ev;
 
@@ -6403,9 +6963,11 @@ class Timer {
 			long val;
 			unix.read(fd, &val, val.sizeof); // gotta clear the pipe
 		} else version(Windows) {
-			if(this.lastEventLoopRoundTriggered == eventLoopRound)
+			auto el = getThisThreadEventLoopImplementation();
+			assert(el);
+			if(this.lastEventLoopRoundTriggered == el.eventLoopRound)
 				return; // never try to actually run faster than the event loop
-			lastEventLoopRoundTriggered = eventLoopRound;
+			lastEventLoopRoundTriggered = el.eventLoopRound;
 		} else version(Arsd_core_kqueue) {
 		} else throw new NotYetImplementedException();
 
@@ -6445,8 +7007,6 @@ version(Windows)
 		ExitProcess(1);
 	}
 
-
-private int eventLoopRound = -1; // so things that assume 0 still work eg lastEventLoopRoundTriggered
 
 
 
@@ -6985,7 +7545,7 @@ version(HasSocket) class AsyncAcceptRequest : AsyncOperationRequest {
 			return "Receive";
 		}
 	}
-	mixin OverlappedIoRequest!(AsyncAcceptResponse, LowLevelOperation);
+	mixin OverlappedIoRequest!(AsyncAcceptResponse, LowLevelOperation, true, true);
 
 	this(AsyncSocket socket, ubyte[] buffer = null, SocketAddress* address = null) {
 		llo = LowLevelOperation(socket, buffer, address);
@@ -7054,7 +7614,7 @@ version(HasSocket) class AsyncReceiveRequest : AsyncOperationRequest {
 			return "Receive";
 		}
 	}
-	mixin OverlappedIoRequest!(AsyncReceiveResponse, LowLevelOperation);
+	mixin OverlappedIoRequest!(AsyncReceiveResponse, LowLevelOperation, true, false);
 
 	this(AsyncSocket socket, ubyte[] buffer, SocketAddress* address, int flags) {
 		llo = LowLevelOperation(socket, buffer, flags, address);
@@ -7116,7 +7676,7 @@ version(HasSocket) class AsyncSendRequest : AsyncOperationRequest {
 			return "Send";
 		}
 	}
-	mixin OverlappedIoRequest!(AsyncSendResponse, LowLevelOperation);
+	mixin OverlappedIoRequest!(AsyncSendResponse, LowLevelOperation, false, true);
 
 	this(AsyncSocket socket, const(ubyte)[] buffer, SocketAddress* address, int flags) {
 		llo = LowLevelOperation(socket, buffer, flags, address);
@@ -7301,39 +7861,78 @@ enum GetFilesResult {
 }
 
 /++
-	This is currently a simplified glob where only the * wildcard in the first or last position gets special treatment or a single * in the middle.
+	This is currently a simplified glob where * gets special treatment, but other pattern characters do not. I might change this later.
 
-	More things may be added later to be more like what Phobos supports.
+
+	Currently, * matches zero or more bytes of any value. Otherwise, other bytes must match exactly in the order they appear in the pattern. The entire filename must match for it to be considered a match.
+
+	If separator is non-zero and not `char_invalid`, spaces directly after the separator are ignored.
+
+	As a nod to the Windows convention, as a special case, `*.*` matches $(I all) files, including ones with a leading dot or ones with no dot at all.
+
+	As a nod to the Unix convention, a `*` matches all files EXCEPT ones that start with a leading dot. Those are only matched by `.*` (and `*.*` per the Windows rule).
+
+	An empty pattern matches no files. You might consider not calling this function at all in that case.
+
+	Matches are case-sensitive, since they work on the level of bytes, not characters.
+
+	History:
+		Support for multiple patterns (via the `separator` argument) was added on November 26, 2026 with an overhaul of the implementation.
 +/
-bool matchesFilePattern(scope const(char)[] name, scope const(char)[] pattern, char star = '*') {
-	if(pattern.length == 0)
-		return false;
-	if(pattern.length == 1 && pattern[0] == star)
-		return true;
-	if(pattern.length > 2 && pattern[0] == star && pattern[$-1] == star) {
-		// if the rest of pattern appears in name, it is good
-		return name.indexOf(pattern[1 .. $-1]) != -1;
-	} else if(pattern[0] == star) {
-		// if the rest of pattern is at end of name, it is good
-		return name.endsWith(pattern[1 .. $]);
-	} else if(pattern[$-1] == star) {
-		// if the rest of pattern is at start of name, it is good
-		return name.startsWith(pattern[0 .. $-1]);
-	} else if(pattern.length >= 3) {
-		char[1] starString = star;
-		auto idx = pattern.indexOf(starString[]);
-		if(idx != -1) {
-			auto lhs = pattern[0 .. idx];
-			auto rhs = pattern[idx + 1 .. $];
-			if(name.length >= lhs.length + rhs.length) {
-				return name.startsWith(lhs) && name.endsWith(rhs);
-			} else {
+bool matchesFilePattern(scope const(char)[] name, scope const(char)[] pattern, char star = '*', char separator = ';') {
+
+	bool scan(scope const(char)[] scanning, scope const(char)[] pattern) {
+		if(pattern == "*.*")
+			return true;
+
+		if(scanning.length && scanning[0] == '.') {
+			if(pattern.length == 0 || pattern[0] != '.')
 				return false;
+		}
+
+		bool consumeAllTillNext;
+		foreach(patternChar; pattern) {
+			if(patternChar == star) {
+				consumeAllTillNext = true;
+			} else {
+				if(consumeAllTillNext) {
+					consumeAllTillNext = false;
+					while(scanning.length && scanning[0] != patternChar)
+						scanning = scanning[1 .. $];
+				}
+				if(scanning.length == 0 || scanning[0] != patternChar)
+					return false;
+				scanning = scanning[1 .. $];
 			}
 		}
+		return (scanning.length == 0 || consumeAllTillNext);
 	}
 
-	return name == pattern;
+	bool skippingSpaces;
+	size_t begin = 0;
+	foreach(idx, patternChar; pattern) {
+		if(skippingSpaces && patternChar == ' ') {
+			begin = idx + 1;
+			continue;
+		}
+		skippingSpaces = false;
+		if(patternChar == separator) {
+			auto currentPattern = pattern[begin .. idx];
+			begin = idx + 1;
+			skippingSpaces = true;
+			if(scan(name, currentPattern))
+				return true;
+		}
+	}
+	pattern = pattern[begin .. $];
+	while(skippingSpaces && pattern.length && pattern[0] == ' ')
+		pattern = pattern[1 .. $];
+	if(pattern.length) {
+		if(scan(name, pattern))
+			return true;
+	}
+
+	return false;
 }
 
 unittest {
@@ -7346,6 +7945,19 @@ unittest {
 
 	assert("test.html".matchesFilePattern("t*.html"));
 	assert(!"test.html".matchesFilePattern("e*.html"));
+	assert("test.html".matchesFilePattern("t*s*.html"));
+	assert(!"test.html".matchesFilePattern("t*m*.html"));
+	assert("test.html".matchesFilePattern("t*e*.html")); // a * need not actually match anything
+
+	assert("test".matchesFilePattern("*.*"));
+	assert("test".matchesFilePattern("*"));
+	assert(!"test".matchesFilePattern(".*"));
+
+	assert(".test".matchesFilePattern("*.*"));
+	assert(!".test".matchesFilePattern("*"));
+	assert(".test".matchesFilePattern(".*"));
+
+	assert(".test".matchesFilePattern("*; .*"));
 }
 
 package(arsd) int indexOf(scope const(char)[] haystack, scope const(char)[] needle) {
@@ -7406,139 +8018,226 @@ unittest {
 	// linux does it by name, windows and bsd do it by handle/descriptor
 	// dispatches change event to either your thread or maybe the any task` queue.
 
+private class FileWatchImpl {
+
+	void delegate(FilePath filename, ChangeOperation op) changeHandler;
+
+	FilePath thisWatchName;
+
+	version(Arsd_core_epoll) {
+		import core.sys.linux.sys.inotify;
+
+		int watchId = -1;
+
+		this(void delegate(FilePath pathModified, ChangeOperation op) changeHandler, FilePath directoryToWatch) {
+			auto el = getThisThreadEventLoopImplementation();
+			this.changeHandler = changeHandler;
+			this.thisWatchName = directoryToWatch;
+
+			uint event_mask = IN_CREATE | IN_MODIFY  | IN_DELETE; // FIXME
+			CharzBuffer dtw = directoryToWatch.path;
+			auto watchId = inotify_add_watch(el.getInotifyFd(), dtw.ptr, event_mask);
+			if(watchId < -1)
+				throw new SystemApiException("inotify_add_watch", errno, [SavedArgument("path", LimitedVariant(directoryToWatch.path))]);
+
+			el.watchMappings[watchId] = this;
+		}
+
+		void dispose() {
+			auto el = getThisThreadEventLoopImplementation();
+			el.watchMappings.remove(watchId); // I could also do this on the IN_IGNORE notification but idk
+			inotify_rm_watch(el.inotifyfd, watchId);
+		}
+
+		// i want the logic here for grouping purposes, but the state is all local to the event loop, so this is called from there.
+		static void inotifyReady(CoreEventLoopImplementation el) {
+			// read from it
+			ubyte[256 /* NAME_MAX + 1 */ + inotify_event.sizeof] sbuffer;
+
+			auto ret = read(el.inotifyfd, sbuffer.ptr, sbuffer.length);
+			if(ret == -1) {
+				auto errno = errno;
+				if(errno == EAGAIN || errno == EWOULDBLOCK)
+					return;
+				throw new SystemApiException("read inotify", errno);
+			} else if(ret == 0) {
+				assert(0, "I don't think this is ever supposed to happen");
+			}
+
+			auto buffer = sbuffer[0 .. ret];
+
+			while(buffer.length > 0) {
+				inotify_event* event = cast(inotify_event*) buffer.ptr;
+				buffer = buffer[inotify_event.sizeof .. $];
+				char[] filename = cast(char[]) buffer[0 .. event.len];
+				buffer = buffer[event.len .. $];
+
+				// note that filename is padded with zeroes, so it is actually a stringz
+
+				if(auto obj = event.wd in el.watchMappings) {
+					auto reported = stringz(filename.ptr).borrow.idup; // FIXME: this is a relative path
+					// writeln(event.mask);
+					(*obj).changeHandler(
+						reported.length ? FilePath(reported) : obj.thisWatchName, // FIXME: this is a relative path
+						ChangeOperation.unknown // FIXME
+					);
+				} else {
+					// it has probably already been removed
+				}
+			}
+		}
+
+	}
+	else
+	version(Arsd_core_kqueue) {
+		int fd;
+		CallbackHelper cb;
+		FilePath path;
+
+		this(void delegate(FilePath pathModified, ChangeOperation op) changeHandler, FilePath fileToWatch) {
+			auto el = getThisThreadEventLoopImplementation();
+			this.changeHandler = changeHandler;
+			this.thisWatchName = fileToWatch;
+
+			this.path = fileToWatch;
+
+			kevent_t ev;
+
+			import core.sys.posix.fcntl;
+			CharzBuffer buffer = CharzBuffer(fileToWatch.path);
+			fd = ErrnoEnforce!open(buffer.ptr, O_RDONLY);
+			setCloExec(fd);
+
+			cb = new CallbackHelper(&triggered);
+
+			// FIXME: need to send to a worker thread if on the osx ui thread... or use the dispatch
+
+			EV_SET(&ev, fd, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_CLEAR, NOTE_WRITE, 0, cast(void*) cb);
+			ErrnoEnforce!kevent(el.kqueuefd, &ev, 1, null, 0, null);
+		}
+
+		void dispose() {
+			ErrnoEnforce!close(fd);
+			fd = -1;
+		}
+
+		private void triggered() {
+			writeln("triggered");
+		}
+	}
+	else
+	version(Arsd_core_windows) {
+		OVERLAPPED overlapped;
+		HANDLE hDirectory;
+		ubyte[] buffer;
+		bool recursive;
+		FilePath directoryName;
+
+		this(void delegate(FilePath pathModified, ChangeOperation op) changeHandler, FilePath directoryToWatch, bool recursive) {
+			this.changeHandler = changeHandler;
+			buffer = new ubyte[](1024);
+			this.recursive = recursive;
+			this.directoryName = directoryToWatch;
+			this.thisWatchName = directoryToWatch;
+
+			WCharzBuffer wname = directoryToWatch.path;
+			hDirectory = CreateFileW(
+				wname.ptr,
+				GENERIC_READ,
+				FILE_SHARE_READ,
+				null,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_BACKUP_SEMANTICS,
+				null
+			);
+			if(hDirectory == INVALID_HANDLE_VALUE)
+				throw new SystemApiException("CreateFileW watch", GetLastError());
+
+			requestRead();
+			getThisThreadEventLoop.addAnchor(this);
+		}
+
+		void dispose() {
+			CancelIoEx(hDirectory, &overlapped);
+			CloseHandle(hDirectory);
+			getThisThreadEventLoop.removeAnchor(this);
+		}
+
+		void requestRead() {
+			DWORD ignored;
+			if(!ReadDirectoryChangesW(
+				hDirectory,
+				buffer.ptr,
+				cast(int) buffer.length,
+				recursive,
+				FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_FILE_NAME,
+				&ignored,
+				&overlapped,
+				&overlappedCompletionRoutine
+			)) {
+				auto error = GetLastError();
+				/+
+				if(error == ERROR_IO_PENDING) {
+					// not expected here, the docs say it returns true when queued
+				}
+				+/
+
+				throw new SystemApiException("ReadDirectoryChangesW", error);
+			}
+		}
+
+		extern(Windows)
+		static void overlappedCompletionRoutine(DWORD dwErrorCode, DWORD dwNumberOfBytesTransferred, LPOVERLAPPED lpOverlapped) @system {
+			typeof(this) rr = cast(typeof(this)) (cast(void*) lpOverlapped - typeof(this).overlapped.offsetof);
+
+			// dwErrorCode
+			auto response = rr.buffer[0 .. dwNumberOfBytesTransferred];
+
+			while(response.length) {
+				auto fni = cast(FILE_NOTIFY_INFORMATION*) response.ptr;
+				auto filename = fni.FileName[0 .. fni.FileNameLength];
+
+				if(fni.NextEntryOffset)
+					response = response[fni.NextEntryOffset .. $];
+				else
+					response = response[$..$];
+
+				// FIXME: I think I need to pin every overlapped op while it is pending
+				// and unpin it when it is returned. GC.addRoot... but i don't wanna do that
+				// every op so i guess i should do a refcount scheme similar to the other callback helper.
+
+				getThisThreadEventLoop.onNextTick(() {
+					rr.changeHandler(
+						FilePath(makeUtf8StringFromWindowsString(filename)), // FIXME: this is a relative path
+						ChangeOperation.unknown // FIXME this is fni.Action
+					);
+				});
+			}
+
+			rr.requestRead();
+		}
+	}
+}
+
+enum ChangeOperation {
+	unknown,
+	deleted, // NOTE_DELETE, IN_DELETE, FILE_NOTIFY_CHANGE_FILE_NAME
+	written, // NOTE_WRITE / NOTE_EXTEND / NOTE_TRUNCATE, IN_MODIFY, FILE_NOTIFY_CHANGE_LAST_WRITE / FILE_NOTIFY_CHANGE_SIZE
+	renamed, // NOTE_RENAME, the moved from/to in linux, FILE_NOTIFY_CHANGE_FILE_NAME
+	metadataChanged // NOTE_ATTRIB, IN_ATTRIB, FILE_NOTIFY_CHANGE_ATTRIBUTES
+
+	// there is a NOTE_OPEN on freebsd 13, and the access change on Windows. and an open thing on linux. so maybe i can do note open/note_read too.
+}
+
 /++
 	PARTIALLY IMPLEMENTED / NOT STABLE
 
 +/
 class DirectoryWatcher {
 	private {
-		version(Arsd_core_windows) {
-			OVERLAPPED overlapped;
-			HANDLE hDirectory;
-			ubyte[] buffer;
-
-			extern(Windows)
-			static void overlappedCompletionRoutine(DWORD dwErrorCode, DWORD dwNumberOfBytesTransferred, LPOVERLAPPED lpOverlapped) @system {
-				typeof(this) rr = cast(typeof(this)) (cast(void*) lpOverlapped - typeof(this).overlapped.offsetof);
-
-				// dwErrorCode
-				auto response = rr.buffer[0 .. dwNumberOfBytesTransferred];
-
-				while(response.length) {
-					auto fni = cast(FILE_NOTIFY_INFORMATION*) response.ptr;
-					auto filename = fni.FileName[0 .. fni.FileNameLength];
-
-					if(fni.NextEntryOffset)
-						response = response[fni.NextEntryOffset .. $];
-					else
-						response = response[$..$];
-
-					// FIXME: I think I need to pin every overlapped op while it is pending
-					// and unpin it when it is returned. GC.addRoot... but i don't wanna do that
-					// every op so i guess i should do a refcount scheme similar to the other callback helper.
-
-					rr.changeHandler(
-						FilePath(makeUtf8StringFromWindowsString(filename)), // FIXME: this is a relative path
-						ChangeOperation.unknown // FIXME this is fni.Action
-					);
-				}
-
-				rr.requestRead();
-			}
-
-			void requestRead() {
-				DWORD ignored;
-				if(!ReadDirectoryChangesW(
-					hDirectory,
-					buffer.ptr,
-					cast(int) buffer.length,
-					recursive,
-					FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_FILE_NAME,
-					&ignored,
-					&overlapped,
-					&overlappedCompletionRoutine
-				)) {
-					auto error = GetLastError();
-					/+
-					if(error == ERROR_IO_PENDING) {
-						// not expected here, the docs say it returns true when queued
-					}
-					+/
-
-					throw new SystemApiException("ReadDirectoryChangesW", error);
-				}
-			}
-		} else version(Arsd_core_epoll) {
-			static int inotifyfd = -1; // this is TLS since it is associated with the thread's event loop
-			static ICoreEventLoop.UnregisterToken inotifyToken;
-			static CallbackHelper inotifycb;
-			static DirectoryWatcher[int] watchMappings;
-
-			static ~this() {
-				if(inotifyfd != -1) {
-					close(inotifyfd);
-					inotifyfd = -1;
-				}
-			}
-
-			import core.sys.linux.sys.inotify;
-
-			int watchId = -1;
-
-			static void inotifyReady() {
-				// read from it
-				ubyte[256 /* NAME_MAX + 1 */ + inotify_event.sizeof] sbuffer;
-
-				auto ret = read(inotifyfd, sbuffer.ptr, sbuffer.length);
-				if(ret == -1) {
-					auto errno = errno;
-					if(errno == EAGAIN || errno == EWOULDBLOCK)
-						return;
-					throw new SystemApiException("read inotify", errno);
-				} else if(ret == 0) {
-					assert(0, "I don't think this is ever supposed to happen");
-				}
-
-				auto buffer = sbuffer[0 .. ret];
-
-				while(buffer.length > 0) {
-					inotify_event* event = cast(inotify_event*) buffer.ptr;
-					buffer = buffer[inotify_event.sizeof .. $];
-					char[] filename = cast(char[]) buffer[0 .. event.len];
-					buffer = buffer[event.len .. $];
-
-					// note that filename is padded with zeroes, so it is actually a stringz
-
-					if(auto obj = event.wd in watchMappings) {
-						(*obj).changeHandler(
-							FilePath(stringz(filename.ptr).borrow.idup), // FIXME: this is a relative path
-							ChangeOperation.unknown // FIXME
-						);
-					} else {
-						// it has probably already been removed
-					}
-				}
-			}
-		} else version(Arsd_core_kqueue) {
-			int fd;
-			CallbackHelper cb;
-		}
-
-		FilePath path;
-		string globPattern;
-		bool recursive;
-		void delegate(FilePath filename, ChangeOperation op) changeHandler;
+		FileWatchImpl[] watches;
 	}
 
-	enum ChangeOperation {
-		unknown,
-		deleted, // NOTE_DELETE, IN_DELETE, FILE_NOTIFY_CHANGE_FILE_NAME
-		written, // NOTE_WRITE / NOTE_EXTEND / NOTE_TRUNCATE, IN_MODIFY, FILE_NOTIFY_CHANGE_LAST_WRITE / FILE_NOTIFY_CHANGE_SIZE
-		renamed, // NOTE_RENAME, the moved from/to in linux, FILE_NOTIFY_CHANGE_FILE_NAME
-		metadataChanged // NOTE_ATTRIB, IN_ATTRIB, FILE_NOTIFY_CHANGE_ATTRIBUTES
-
-		// there is a NOTE_OPEN on freebsd 13, and the access change on Windows. and an open thing on linux. so maybe i can do note open/note_read too.
-	}
 
 	/+
 		Windows and Linux work best when you watch directories. The operating system tells you the name of files as they change.
@@ -7574,85 +8273,60 @@ class DirectoryWatcher {
 		You should always offer some way for the user to force a refresh and not rely on notifications being present; they are a convenience when they work, not an always reliable method.
 	+/
 	this(FilePath directoryToWatch, string globPattern, bool recursive, void delegate(FilePath pathModified, ChangeOperation op) dg) {
-		this.path = directoryToWatch;
-		this.globPattern = globPattern;
-		this.recursive = recursive;
-		this.changeHandler = dg;
 
-		version(Arsd_core_windows) {
-			WCharzBuffer wname = directoryToWatch.path;
-			buffer = new ubyte[](1024);
-			hDirectory = CreateFileW(
-				wname.ptr,
-				GENERIC_READ,
-				FILE_SHARE_READ,
-				null,
-				OPEN_EXISTING,
-				FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_BACKUP_SEMANTICS,
-				null
-			);
-			if(hDirectory == INVALID_HANDLE_VALUE)
-				throw new SystemApiException("CreateFileW", GetLastError());
+		void patternFilterer(FilePath pathModified, ChangeOperation op) {
+			if(pathModified.filename.matchesFilePattern(globPattern))
+				dg(pathModified, op);
+		}
 
-			requestRead();
+		version(Windows) {
+			watches ~= new FileWatchImpl(&patternFilterer, directoryToWatch, recursive);
 		} else version(Arsd_core_epoll) {
-			auto el = getThisThreadEventLoop();
-
-			// no need for sync because it is thread-local
-			if(inotifyfd == -1) {
-				inotifyfd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-				if(inotifyfd == -1)
-					throw new SystemApiException("inotify_init1", errno);
-
-				inotifycb = new CallbackHelper(&inotifyReady);
-				inotifyToken = el.addCallbackOnFdReadable(inotifyfd, inotifycb);
-			}
-
-			uint event_mask = IN_CREATE | IN_MODIFY  | IN_DELETE; // FIXME
-			CharzBuffer dtw = directoryToWatch.path;
-			auto watchId = inotify_add_watch(inotifyfd, dtw.ptr, event_mask);
-			if(watchId < -1)
-				throw new SystemApiException("inotify_add_watch", errno, [SavedArgument("path", LimitedVariant(directoryToWatch.path))]);
-
-			watchMappings[watchId] = this;
-
-			// FIXME: recursive needs to add child things individually
-
+			watches ~= new FileWatchImpl(&patternFilterer, directoryToWatch);
+			// FIXME: if recursive, scan for subdirectories too
 		} else version(Arsd_core_kqueue) {
-			auto el = cast(CoreEventLoopImplementation) getThisThreadEventLoop();
+			watches ~= new FileWatchImpl(&patternFilterer, directoryToWatch);
 
-			// FIXME: need to scan for globPattern
+			// FIXME: need to scan for globPattern and add the existing files too
 			// when a new file is added, i'll have to diff my list to detect it and open it too
 			// and recursive might need to scan down too.
-
-			kevent_t ev;
-
-			import core.sys.posix.fcntl;
-			CharzBuffer buffer = CharzBuffer(directoryToWatch.path);
-			fd = ErrnoEnforce!open(buffer.ptr, O_RDONLY);
-			setCloExec(fd);
-
-			cb = new CallbackHelper(&triggered);
-
-			EV_SET(&ev, fd, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_CLEAR, NOTE_WRITE, 0, cast(void*) cb);
-			ErrnoEnforce!kevent(el.kqueuefd, &ev, 1, null, 0, null);
 		} else assert(0, "Not yet implemented for this platform");
 	}
 
-	private void triggered() {
-		writeln("triggered");
+	/++
+		History:
+			Added November 18, 2026
+	+/
+	this(FilePath[] filesToWatch, void delegate(FilePath pathModified, ChangeOperation op) dg) {
+		version(Windows) {
+			// we need to open the directories and filter the events
+			string[string] directories;
+			foreach(file; filesToWatch) {
+				auto dn = file.directoryName;
+				if(dn.length == 0)
+					dn = ".";
+				if(dn in directories)
+					continue;
+				directories[dn] = dn;
+				watches ~= new FileWatchImpl(dg, FilePath(dn), false);
+			}
+		} else version(Arsd_core_epoll) {
+			// can open each file individually on the inotify
+			foreach(file; filesToWatch) {
+				watches ~= new FileWatchImpl(dg, file);
+			}
+		} else version(Arsd_core_kqueue) {
+			// can open each file individually on the kqueue
+			foreach(file; filesToWatch) {
+				watches ~= new FileWatchImpl(dg, file);
+			}
+		} else assert(0, "Not yet implemented for this platform");
 	}
 
 	void dispose() {
-		version(Arsd_core_windows) {
-			CloseHandle(hDirectory);
-		} else version(Arsd_core_epoll) {
-			watchMappings.remove(watchId); // I could also do this on the IN_IGNORE notification but idk
-			inotify_rm_watch(inotifyfd, watchId);
-		} else version(Arsd_core_kqueue) {
-			ErrnoEnforce!close(fd);
-			fd = -1;
-		}
+		foreach(watch; watches)
+			watch.dispose();
+		watches = null;
 	}
 }
 
@@ -7670,7 +8344,7 @@ void main() {
 	auto w = new DirectoryWatcher(FilePath("."), "*", false, (path, op) {
 		writeln(path.path);
 	});
-	getThisThreadEventLoop().run(() => false);
+	getThisThreadEventLoop().run();
 }
 
 /++
@@ -7697,7 +8371,7 @@ void main() {
 /++
 	Implementation details of some requests. You shouldn't need to know any of this, the interface is all public.
 +/
-mixin template OverlappedIoRequest(Response, LowLevelOperation) {
+mixin template OverlappedIoRequest(Response, LowLevelOperation, bool readable, bool writable) {
 	private {
 		LowLevelOperation llo;
 
@@ -7713,16 +8387,13 @@ mixin template OverlappedIoRequest(Response, LowLevelOperation) {
 				rr.response = typeof(rr.response)(SystemErrorCode(dwErrorCode), rr.llo.buffer[0 .. dwNumberOfBytesTransferred]);
 				rr.state_ = State.complete;
 
-				if(rr.oncomplete)
-					rr.oncomplete(rr);
-
 				// FIXME: on complete?
+				getThisThreadEventLoop().onNextTick(&rr.queueable);
 				// this will queue our CallbackHelper and that should be run at the end of the event loop after it is woken up by the APC run
 			}
 		}
 
 		version(Posix) {
-			ICoreEventLoop.RearmToken eventRegistration;
 			CallbackHelper cb;
 
 			final CallbackHelper getCb() {
@@ -7738,16 +8409,21 @@ mixin template OverlappedIoRequest(Response, LowLevelOperation) {
 			}
 
 			void markCompleted(long ret, int errno) {
-				// maybe i should queue an apc to actually do it, to ensure the event loop has cycled... FIXME
 				if(ret == -1)
 					response = typeof(response)(SystemErrorCode(errno), null);
 				else
 					response = typeof(response)(SystemErrorCode(0), llo.buffer[0 .. cast(size_t) ret]);
 				state_ = State.complete;
 
-				if(oncomplete)
-					oncomplete(this);
+				// maybe i should queue an user function to actually do it, to ensure the event loop has cycled...
+				getThisThreadEventLoop().onNextTick(&queueable);
 			}
+		}
+
+		void queueable() {
+			if(oncomplete)
+				oncomplete(this);
+			this.fulfillWith(response);
 		}
 	}
 
@@ -7783,10 +8459,9 @@ mixin template OverlappedIoRequest(Response, LowLevelOperation) {
 
 			auto errno = errno;
 			if(ret == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) { // unable to complete right now, register and try when it is ready
-				if(eventRegistration is typeof(eventRegistration).init)
-					eventRegistration = getThisThreadEventLoop().addCallbackOnFdReadableOneShot(this.llo.file.handle, this.getCb);
-				else
-					eventRegistration.rearm();
+				assert(llo.file);
+				assert(llo.file.eventRegistration);
+				llo.file.eventRegistration.subscribeToEvents(readable, writable, false /* recurring */, getCb);
 			} else {
 				// i could set errors sync or async and since it couldn't even start, i think a sync exception is the right way
 				if(ret == -1)
@@ -7805,7 +8480,7 @@ mixin template OverlappedIoRequest(Response, LowLevelOperation) {
 			// Windows will notify us when the cancellation is complete, so we need to wait for that before updating the state
 		} else version(Posix) {
 			if(state_ != State.unused)
-				eventRegistration.unregister();
+				llo.file.eventRegistration.unregister();
 			markCompleted(-1, ECANCELED);
 		}
 	}
@@ -7851,10 +8526,13 @@ mixin template OverlappedIoRequest(Response, LowLevelOperation) {
 
 		This must only be called when the operation has already completed.
 	+/
-	void repeat() {
+	void repeat(ubyte[] buffer, long offset = 0) {
 		if(state_ != State.complete)
 			throw new Exception("wrong use, cannot repeat if not complete");
 		state_ = State.unused;
+		llo.buffer = buffer;
+		static if(__traits(hasMember, llo, "offset"))
+			llo.offset = offset;
 		start();
 	}
 
@@ -7890,7 +8568,7 @@ version(HasSocket) final class AsyncWriteRequest : AsyncOperationRequest {
 			return "Write";
 		}
 	}
-	mixin OverlappedIoRequest!(AsyncWriteResponse, LowLevelOperation);
+	mixin OverlappedIoRequest!(AsyncWriteResponse, LowLevelOperation, false, true);
 
 	this(AsyncFile file, ubyte[] buffer, long offset) {
 		this.llo = LowLevelOperation(file, buffer, offset);
@@ -7951,7 +8629,7 @@ version(HasSocket) final class AsyncReadRequest : AsyncOperationRequest {
 			return "Read";
 		}
 	}
-	mixin OverlappedIoRequest!(AsyncReadResponse, LowLevelOperation);
+	mixin OverlappedIoRequest!(AsyncReadResponse, LowLevelOperation, true, false);
 
 	/++
 		The file must have the overlapped flag enabled on Windows and the nonblock flag set on Posix.
@@ -7989,37 +8667,148 @@ class AsyncReadResponse : AsyncOperationResponse {
 }
 
 /+
+
 	Tasks:
 		startTask()
 		startSubTask() - what if it just did this when it knows it is being run from inside a task?
 		runHelperFunction() - whomever it reports to is the parent
 +/
 
-version(HasThread) class SchedulableTask : Fiber {
-	private void delegate() dg;
+/++
+	A `SchedulableTask` is a function that can be put on hold and rescheduled in the future. It is a building block for async functions and is currently built upon druntime's [Fiber] class.
 
-	// linked list stuff
-	private static SchedulableTask taskRoot;
-	private SchedulableTask previous;
-	private SchedulableTask next;
+
+	NEVER call druntime's Fiber.yield. ALWAYS yield and call through the public functions here.
+
+	ANY time you wake up, you have to be ready for it to be spurious. Check your condition and yield again if it was a false alarm.
+
+	Keeping a reference to anything on the fiber's stack after it returns is illegal.
++/
+// FIXME: the taskRoot should perhaps only live on the UI thread, so it alone is responsible for bookkeeeping. druntime keeps fibers around even if there's no other visible reference because it scans the hold tasks so we don't need too much info and letting the ui thread track is for signal and cancellation purposes and will be easier than trying to keep the lists synced if a task migrates across threads.
+version(HasThread) class SchedulableTask : Fiber {
+	private void delegate(SchedulableTaskController controller) dg;
+
+	debug {
+		string file;
+		size_t line;
+		static struct DebugInfo {
+			string file;
+			size_t line;
+			bool onHold;
+		}
+		DebugInfo debugInfo() {
+			return DebugInfo(
+				file,
+				line,
+				state == State.HOLD,
+			);
+		}
+	}
 
 	// need the controlling thread to know how to wake it up if it receives a message
 	private Thread controllingThread;
 
+	private void delegate() onPostYield;
+
+	private void delegate() sigIntHandler;
+	private bool callSigIntHandler() {
+		if(sigIntHandler is null)
+			return false;
+		// sigintHandlerInsideEventLoop();
+		if(sigIntHandler)
+			runWhenNextYieldReturns ~= sigIntHandler;
+
+		scheduleOnThisThread();
+		return true;
+	}
+
+	private void delegate() sigHupHandler;
+	private bool callSigHupHandler() {
+		if(sigHupHandler is null)
+			return false;
+		// sigintHandlerInsideEventLoop();
+		if(sigHupHandler)
+			runWhenNextYieldReturns ~= sigHupHandler;
+
+		scheduleOnThisThread();
+		return true;
+	}
+
+
+	private void delegate()[] runWhenNextYieldReturns;
+
+	/++
+		Register for your next wakeup in the onPostYield method. onPostYield is run immediately after the fiber yields, back in the direct context of the event loop.
+
+		If you want it to be manual wakeup later, pass an empty function. Do NOT pass `null`.
+	+/
+	void yield(void delegate() onPostYield) {
+		assert(onPostYield !is null);
+		this.onPostYield = onPostYield;
+		Fiber.yield();
+		try {
+			foreach(dg; runWhenNextYieldReturns)
+				dg();
+		} finally {
+			runWhenNextYieldReturns = runWhenNextYieldReturns[0 .. 0];
+			runWhenNextYieldReturns.assumeSafeAppend();
+		}
+		if(cancelled)
+			throw new TaskCancelledException();
+	}
+
+	private void call() {
+		if(state != State.HOLD)
+			return;
+		try {
+			Fiber.call(Rethrow.yes);
+		} finally {
+			assert(this.onPostYield !is null, "Do NOT call Fiber.yield! It doesn't set up the recall. Use the method on SchedulableTask instead.");
+			auto opy = onPostYield;
+			onPostYield = null;
+			opy();
+		}
+	}
+
+	void runOnThisThread() {
+		call();
+	}
+
+	void scheduleOnThisThread() {
+		getThisThreadEventLoop().onNextTick(&call);
+	}
+
+	void scheduleOnWorkerPool() {
+		CoreEventLoopImplementation.ensureGlobalsInitialized();
+		CoreWorkerThread.ensureSetup();
+		if(CoreWorkerThread.runningCount == 0)
+			throw new Exception("no threads are running");
+		CoreEventLoopImplementation.runInTaskRunnerQueue.enqueue(UserModeCallback(&call));
+	}
+
 	// the api
 
-	this(void delegate() dg, size_t stackSize = 4096 * 1000 /* 4 MB default */) {
+	this(void delegate() dg, size_t stackSize = 4096 * 1000 /* 4 MB default */, string file = __FILE__, size_t line = __LINE__) {
+		this((SchedulableTaskController ignored) {
+			dg();
+		}, stackSize, file, line);
+	}
+
+	this(void delegate(SchedulableTaskController controller) dg, size_t stackSize = 4096 * 1000 /* 4 MB default */, string file = __FILE__, size_t line = __LINE__) {
 		assert(dg !is null);
+
+		debug this.file = file;
+		debug this.line = line;
 
 		this.dg = dg;
 		super(&taskRunner, stackSize);
 
-		if(taskRoot !is null) {
-			this.next = taskRoot;
-			taskRoot.previous = this;
-		}
-		taskRoot = this;
+		callbackHelper = new CallbackHelper(&this.runOnThisThread, false);
+
+		addTaskToList();
 	}
+
+	CallbackHelper callbackHelper;
 
 	/+
 	enum BehaviorOnCtrlC {
@@ -8037,11 +8826,23 @@ version(HasThread) class SchedulableTask : Fiber {
 		// otherwise if we're calling from an appropriate thread, we can call it immediately
 		// otherwise we need to queue a wakeup to its own thread.
 		// tbh we should prolly just queue it every time
+
+		if(this.state == State.HOLD) {
+			// writeln("task cancellation scheduled ", cast(void*) this);
+			this.scheduleOnThisThread();
+		}
+	}
+
+	final void callWithRethrow() {
+		call();
 	}
 
 	private void taskRunner() {
 		try {
-			dg();
+			if(auto controller = inSchedulableTask())
+				dg(controller);
+			else
+				assert(0); // how did we even get here???
 		} catch(TaskCancelledException tce) {
 			// this space intentionally left blank;
 			// the purpose of this exception is to just
@@ -8054,19 +8855,64 @@ version(HasThread) class SchedulableTask : Fiber {
 				taskUncaughtException(t);
 			}
 		} finally {
-			if(this is taskRoot) {
-				taskRoot = taskRoot.next;
-				if(taskRoot !is null)
-					taskRoot.previous = null;
-			} else {
-				assert(this.previous !is null);
-				assert(this.previous.next is this);
-				this.previous.next = this.next;
-				if(this.next !is null)
-					this.next.previous = this.previous;
-			}
+			assert(onPostYield is null);
+			onPostYield = &markTaskFinished;
 		}
 	}
+
+	private void markTaskFinished() {
+		assert(this.state == State.TERM);
+
+		if(this.oncomplete)
+			this.oncomplete();
+
+		removeTaskFromList();
+	}
+
+	void delegate() oncomplete;
+
+
+	// linked list stuff, used by the ui thread's bookkeeping
+	private SchedulableTask previous;
+	private SchedulableTask next;
+
+	private void addTaskToList() {
+		if(uiThreadLoop is null) getThisThreadEventLoop();
+		uiThreadLoop.onNextTick(&addTaskToList_Impl);
+	}
+
+	private void addTaskToList_Impl() {
+		// MUST be called from the ui thread
+		if(uiThreadLoop.taskRoot !is null) {
+			this.next = uiThreadLoop.taskRoot;
+			uiThreadLoop.taskRoot.previous = this;
+		}
+		uiThreadLoop.taskRoot = this;
+	}
+
+	private void removeTaskFromList() {
+		uiThreadLoop.onNextTick(&removeTaskFromList_Impl);
+	}
+
+	private void removeTaskFromList_Impl() {
+		// MUST be called from the ui thread
+		assert(this.state == State.TERM);
+		if(this is uiThreadLoop.taskRoot) {
+			uiThreadLoop.taskRoot = uiThreadLoop.taskRoot.next;
+			if(uiThreadLoop.taskRoot !is null)
+				uiThreadLoop.taskRoot.previous = null;
+		} else {
+			assert(this.previous !is null);
+			assert(this.previous.next is this);
+			this.previous.next = this.next;
+			if(this.next !is null)
+				this.next.previous = this.previous;
+		}
+
+		// lest it leak its stack...
+		.destroy(this);
+	}
+
 }
 
 /++
@@ -8112,33 +8958,76 @@ version(HasThread) struct SchedulableTaskController {
 	}
 
 	/++
+		Pass `null` to restore default handling. Returns the old handler.
+	+/
+	void delegate() setSigIntHandler(void delegate() dg, string file = __FILE__, size_t line = __LINE__) {
+		auto old = this.fiber.sigIntHandler;
+		this.fiber.sigIntHandler = dg;
+		return old;
+	}
+
+	/// ditto
+	void delegate() setSigHupHandler(void delegate() dg, string file = __FILE__, size_t line = __LINE__) {
+		auto old = this.fiber.sigHupHandler;
+		this.fiber.sigHupHandler = dg;
+		return old;
+	}
+
+	/++
+		Yields the thread to check for cancellation and let other work proceed, but schedules it to start back up as soon as possible.
+	+/
+	void yield() {
+		fiber.yield(&fiber.scheduleOnThisThread);
+	}
+
+	/++
+	+/
+	void sleep(Duration howLong, string file = __FILE__, size_t line = __LINE__) {
+		fiber.yield(() {
+			auto umt = new UserModeTimer(howLong, &fiber.runOnThisThread, false, file, line);
+		});
+	}
+
+	// i don't like this one but it supports ae promises
+	void yieldWithUserDefinedWakeup(void delegate(SchedulableTask st) dg) {
+		fiber.yield(() { dg(fiber); });
+	}
+
+	/++
 
 	+/
 	version(Posix)
 	void yieldUntilReadable(NativeFileHandle handle) {
 		assert(fiber !is null);
 
-		auto cb = new CallbackHelper(() { fiber.call(); });
-
-		// FIXME: if the fd is already registered in this thread it can throw...
-		version(Windows)
-			auto rearmToken = getThisThreadEventLoop().addCallbackOnFdReadableOneShot(handle, cb);
-		else
-			auto rearmToken = getThisThreadEventLoop().addCallbackOnFdReadableOneShot(handle, cb);
+		ICoreEventLoop.UnregisterToken unregisterToken;
+		// from the perspective of the fiber, this is only ever called after the callback...
+		scope(exit)
+			if(unregisterToken)
+				unregisterToken.unregister();
 
 		// FIXME: this is only valid if the fiber is only ever going to run in this thread!
-		fiber.yield();
-
-		rearmToken.unregister();
-
-		// what if there are other messages, like a ctrl+c?
-		if(fiber.cancelled)
-			throw new TaskCancelledException();
+		fiber.yield((){
+			auto cb = new CallbackHelper(() { fiber.call(); });
+			unregisterToken = getThisThreadEventLoop().registerFd(handle);
+			unregisterToken.subscribeToEvents(true, false, false, cb);
+		});
 	}
 
 	version(Windows)
 	void yieldUntilSignaled(NativeFileHandle handle) {
-		// add it to the WaitForMultipleObjects thing w/ a cb
+		assert(fiber !is null);
+
+		ICoreEventLoop.UnregisterToken unregisterToken;
+		// from the perspective of the fiber, this is only ever called after the callback...
+		scope(exit)
+			if(unregisterToken)
+				unregisterToken.unregister();
+
+		fiber.yield(() {
+			auto cb = new CallbackHelper(() { fiber.call(); });
+			unregisterToken = getThisThreadEventLoop().addCallbackOnHandleReady(handle, cb);
+		});
 	}
 }
 
@@ -8174,7 +9063,7 @@ version(HasThread) private class ArsdThread : Thread {
 }
 +/
 
-version(HasThread) private class CoreWorkerThread : Thread {
+version(HasThread) package/*private*/ class CoreWorkerThread : Thread {
 	this(EventLoopType type) {
 		this.type = type;
 
@@ -8183,12 +9072,28 @@ version(HasThread) private class CoreWorkerThread : Thread {
 		super(&run);
 	}
 	void run() {
-		eventLoop = getThisThreadEventLoop(this.type);
+		eventLoop = getThisThreadEventLoopImplementation(this.type);
 		atomicOp!"+="(startedCount, 1);
 		atomicOp!"+="(runningCount, 1);
 		scope(exit) {
-			atomicOp!"-="(runningCount, 1);
+			if(atomicOp!"-="(runningCount, 1) == 0) {
+				synchronized {
+					started = false;
+				}
+			}
+			if(uiThreadLoop)
+				uiThreadLoop.onNextTick(() {
+					// should I remove it from the taskRunners array? but the program should be terminating due to the exception propagating out of join() too
+					this.join();
+				});
+			eventLoop.teardown();
+			eventLoop = null;
 		}
+
+		// this thread has no business intercepting signals from the main thread,
+		// so gonna block a couple of them
+		version(Posix)
+			eventLoop.blockSignalsIntendedForUiThread();
 
 		eventLoop.run(() => cancelled);
 	}
@@ -8197,10 +9102,14 @@ version(HasThread) private class CoreWorkerThread : Thread {
 
 	void cancel() {
 		cancelled = true;
+		if(eventLoop) {
+			eventLoop.cancelAllTasks();
+			eventLoop.wake();
+		}
 	}
 
 	EventLoopType type;
-	ICoreEventLoop eventLoop;
+	CoreEventLoopImplementation eventLoop;
 
 	__gshared static {
 		CoreWorkerThread[] taskRunners;
@@ -8213,6 +9122,22 @@ version(HasThread) private class CoreWorkerThread : Thread {
 		shared(int) runningCount;
 
 		bool started;
+
+		void ensureSetup() {
+			synchronized {
+				if(!started) {
+					auto numCpus = numberOfCpus();
+					auto numWorkers = numCpus;
+					if(numWorkers <= 0)
+						numWorkers = 1;
+					auto numHelpers = numCpus / 2;
+					if(numHelpers <= 0)
+						numHelpers = 1;
+
+					setup(numWorkers, numHelpers);
+				}
+			}
+		}
 
 		void setup(int numberOfTaskRunners, int numberOfHelpers) {
 			assert(!started);
@@ -8232,7 +9157,7 @@ version(HasThread) private class CoreWorkerThread : Thread {
 
 				const expectedCount = numberOfHelpers + numberOfTaskRunners;
 
-				while(startedCount < expectedCount) {
+				while(runningCount < expectedCount) {
 					Thread.yield();
 				}
 
@@ -8242,16 +9167,35 @@ version(HasThread) private class CoreWorkerThread : Thread {
 
 		void cancelAll() {
 			foreach(runner; taskRunners)
-				runner.cancel();
+				try
+					runner.cancel();
+				catch(Throwable t) {}
 			foreach(runner; helperRunners)
-				runner.cancel();
+				try
+					runner.cancel();
+				catch(Throwable t) {}
 
 		}
+
+		/+
+		/++
+			runs a delegate once in each of the task runner threads.
+
+			can be used to help set up for a distributed socket listener, but this isn't actually the right function to do that at a high level, since on Windows, an AcceptEx with the task runner iocp can do that job better. but i guess you still might want to call AcceptEx 1x / thread and this could help with that.... just still make sure you associate with the right iocp to get best results.
+		+/
+		void runInAllTaskRunners(void delegate() cb) {
+			ensureSetup();
+			foreach(runner; taskRunners) {
+				runner.eventLoop.onNextTick(cb);
+			}
+		}
+		+/
 	}
 }
 
 private int numberOfCpus() {
-	return 4; // FIXME
+	import core.cpuid;
+	return threadsPerCPU();
 }
 
 /++
@@ -8291,7 +9235,7 @@ version(HasThread) struct ArsdCoreApplication {
 
 	+/
 	this(string applicationName, int numberOfTaskRunners, int numberOfHelpers) {
-		impl = getThisThreadEventLoop(EventLoopType.Explicit);
+		impl = getThisThreadEventLoop(EventLoopType.Ui);
 		CoreWorkerThread.setup(numberOfTaskRunners, numberOfHelpers);
 	}
 
@@ -8311,6 +9255,7 @@ version(HasThread) struct ArsdCoreApplication {
 
 	void exitApplication() {
 		CoreWorkerThread.cancelAll();
+		impl.exitApplication();
 	}
 
 	void waitForWorkersToExit(int timeoutMilliseconds) {
@@ -8320,135 +9265,533 @@ version(HasThread) struct ArsdCoreApplication {
 	private bool alreadyRun;
 
 	void run() {
-		impl.run(() => false);
+		impl.run();
 		alreadyRun = true;
 	}
 }
 
+/++
+	A best-effort timer run with minimal support from the operating system; that is, one that runs in user mode. It works by scheduling function calls on the current thread's event loop some time on or after the specified timeout. It may run significantly later than you wanted if the event loop is busy, the computer goes to sleep, or the operating system schedules loop timeouts imprecisely.
+
+
+	See_Also:
+		[OperatingSystemTimer] for a timer backed by the operating system. An OS-backed timer may be more precise, use the real time clock, or be able to be handled by any available thread instead of just the same one that created it compared to a `UserModeTimer`.
++/
+class UserModeTimer {
+	private MonoTime dueTime;
+	private bool cancelled;
+	private Duration timeout;
+	private bool recurring;
+
+	private void delegate() onTrigger;
+
+	debug {
+		string file;
+		size_t line;
+		static struct DebugInfo {
+			string file;
+			size_t line;
+			Duration timeout;
+			bool cancelled;
+		}
+		DebugInfo debugInfo() {
+			DebugInfo di;
+			di.file = file;
+			di.line = line;
+			di.timeout = timeout;
+			di.cancelled = this.cancelled;
+			return di;
+		}
+	}
+
+	/++
+
+	+/
+	this(Duration timeout, void delegate() onTrigger, bool recurring, string file = __FILE__, size_t line = __LINE__) {
+		assert(onTrigger !is null);
+		assert(!recurring || timeout > msecs(0), "recurring timers cannot have timeout of zero or less");
+
+		debug this.file = file;
+		debug this.line = line;
+
+		this.timeout = timeout;
+		this.onTrigger = onTrigger;
+		this.cancelled = false;
+		this.dueTime = MonoTime.currTime + timeout;
+		this.recurring = recurring;
+		arm();
+	}
+
+	/++
+		If this is a recurring timer, it will never be scheduled to run in rapid succession. It will instead just miss one or more scheduled triggerings and call this delegate instead so you can make note of it.
+	+/
+	public void delegate(int count) onMissedTriggers;
+
+	private void arm() {
+		auto eli = getThisThreadEventLoopImplementation();
+		eli.userModeTimerQueue.add(this);
+		// writeln(eli.userModeTimerQueue.length);
+	}
+
+	/++
+		Cancels the timer immediately.
+	+/
+	void cancel() {
+		cancelled = true;
+	}
+
+	/++
+		Modifies the timer parameters. The new schedule will ONLY take effect AFTER the originally scheduled call. If you call `modify` from inside your trigger function, it will take effect immediately. If you want it to replace a currently scheduled call before it triggers, you must cancel the old timer and create a new one.
+	+/
+	void modify(Duration newTimeout, bool newRecurring) {
+		assert(!cancelled);
+		this.timeout = newTimeout;
+		this.recurring = newRecurring;
+	}
+
+	int opCmp(UserModeTimer rhs) {
+		assert(rhs !is null);
+		long diff = (this.dueTime - rhs.dueTime).total!"hnsecs";
+		if(diff > int.max)
+			return int.max;
+		if(diff < int.min)
+			return int.min;
+		return cast(int) diff;
+	}
+	alias opCmp = Object.opCmp;
+
+	private void trigger(MonoTime loopTime) {
+		onTrigger();
+		if(!cancelled && recurring) {
+			auto now = MonoTime.currTime;
+			int steps = 0;
+			while(dueTime <= now) {
+				dueTime += timeout;
+				steps++;
+			}
+			if(steps > 1 && onMissedTriggers !is null)
+				onMissedTriggers(steps - 1);
+			arm();
+		}
+	}
+
+	/++
+		Calls the timer on the next event loop iteration, even if it isn't scheduled to run yet.
+
+		This does not affect the schedule at all. All subsequent runs will still be triggered on the original schedule (if not cancelled).
+	+/
+	void callEarly() {
+		getThisThreadEventLoop().onNextTick(onTrigger);
+	}
+}
+
+/++
+	Represents a future value, which will be determined asynchronously.
+
+	History:
+		Added October 28, 2026
++/
+class Future(T) {
+	ResolutionStatus status;
+
+	T result;
+	Throwable exception;
+
+	void delegate() onresolution;
+
+	// do NOT call these from another thread. the promise needs to only be called from one thread at a time
+	// if it might be resolved from another thread than it is waiting (or if it waits on another thread it resolves),
+	// you need to handle that differently by sending a message back to its owning thread.
+	void fulfillWith(T result) {
+		this.result = result;
+		this.markResolved();
+	}
+
+	// do NOT call these from another thread
+	void rejectWith(Throwable exception) {
+		this.exception = exception;
+		this.markResolved();
+	}
+
+	private void markResolved() {
+		this.status = ResolutionStatus.resolved;
+		scheduleCall();
+		if(onresolution)
+			onresolution();
+	}
+
+	private void scheduleCall() {
+		if(taskAwaiting) {
+			// and FIXME: when i schedule the call, it probably should NOT be on this thread, but on whatever thread is awaiting it or the task prefers to be on
+			taskAwaiting.scheduleOnThisThread();
+			taskAwaiting = null;
+		}
+	}
+
+	private SchedulableTask taskAwaiting;
+
+	// do NOT call these from another thread
+	T waitForCompletion() {
+		if(auto controller = inSchedulableTask()) {
+			// if it is not already done, we need to yield and hold until it is done.
+			if(this.status == ResolutionStatus.pending) {
+				// is it possible to finish between the yield but before the onPostYield?
+				// on this thread, no, but what if some other thread fulfilled it?
+				// i think we should probably not allow that. even if the other thread fulfils it,
+				// it should send a message back to the task's owning thread to actually make it happen.
+				//
+				// note that no messages are processed on this thread in between yield and onPostYield.
+				controller.fiber.yield(() {
+					this.taskAwaiting = controller.fiber;
+				});
+			}
+			// it is already done, just return it without even bothering to yield
+			if(exception !is null)
+				throw exception;
+			return result;
+		} else {
+			return waitForCompletionSynchronously();
+		}
+	}
+
+	protected T waitForCompletionSynchronously() {
+		assert(0, "Don't call future.waitForCompletion outside of a async task.");
+	}
+}
+
+unittest {
+	Future!int calculateValueInOtherThread() {
+		auto future = new Future!int;
+		runInWorkerThreadAsync(
+			() shared {
+				// import core.thread; Thread.sleep(3.seconds);
+				return 42;
+			},
+			(int result) {
+				future.fulfillWith(result);
+			},
+			(Throwable error) {
+				future.rejectWith(error);
+			}
+		);
+		return future;
+	}
+
+	auto task = new SchedulableTask(() {
+		auto v = calculateValueInOtherThread();
+		v.waitForCompletion();
+		getThisThreadEventLoop.exitApplication;
+	});
+	task.scheduleOnThisThread();
+	getThisThreadEventLoop().run();
+}
+
+enum ResolutionStatus {
+	pending,
+	resolved
+}
+
+version(Windows)
+package(arsd) HANDLE getTaskRunnerIocp() {
+	CoreWorkerThread.ensureSetup();
+	getThisThreadEventLoop(); // to ensure the globals are is initialized
+	return CoreEventLoopImplementation.runInTaskRunnerQueue.iocp;
+}
+
+void acceptConnectionsAmongstTaskRunners(NativeSocketHandle fd, void delegate() doaccept) {
+	CoreWorkerThread.ensureSetup();
+	version(Windows) {
+		// associate the listener with the iocp and AcceptEx for each task runner thread
+
+	} else {
+		// subscribe to events from the listener in each task runner thing
+		ICoreEventLoop.UnregisterToken[] tokens;
+		foreach(runner; CoreWorkerThread.taskRunners) {
+			auto token = runner.eventLoop.registerFd(fd);
+			token.subscribeToEvents(true, false, true, doaccept);
+			tokens ~= token;
+		}
+
+		// FIXME: return tokens
+	}
+}
+
+void stopAcceptingConnectionsAmongstTaskRunners() {
+	// undo the above
+}
+
+/+
+void readDatagramsAmongstTaskRunners() {
+
+}
++/
+
 
 private class CoreEventLoopImplementation : ICoreEventLoop {
-	version(EmptyEventLoop) RunOnceResult runOnce(Duration timeout = Duration.max) { return RunOnceResult(RunOnceResult.Possibilities.LocalExit); }
+	private SchedulableTask taskRoot;
+
+	private int function() getTimeout;
+	override void setSdpyTimeout(int function() fn) {
+		getTimeout = fn;
+	}
+
+	private MinHeap!UserModeTimer userModeTimerQueue;
+	private CallbackQueueForOneThread thisThreadQueue;
+
+	private int registeredItemCount;
+	override int getRegisteredItemCount() { return registeredItemCount; }
+
+	void clearThisThreadQueue() {
+		if(thisThreadQueue)
+			thisThreadQueue.callback.call();
+	}
+
+	debug static struct RegisteredItem {
+		size_t handle;
+		string file;
+		size_t line;
+	}
+	debug private RegisteredItem[size_t] registeredItems;
+
+	override void addRegisteredItem(size_t handle, string file = __FILE__, size_t line = __LINE__) {
+		registeredItemCount++;
+		debug registeredItems[handle] = RegisteredItem(handle, file, line);
+	}
+	override void subtractRegisteredItem(size_t handle) {
+		registeredItemCount--;
+		debug registeredItems.remove(handle);
+	}
+
+	Object[Object] anchors;
+	override void addAnchor(Object obj) {
+		anchors[obj] = obj;
+	}
+	override void removeAnchor(Object obj) {
+		anchors.remove(obj);
+		wake();
+	}
+
+	EventLoopType eventLoopType;
+
+	this(EventLoopType elt) {
+		ensureGlobalsInitialized();
+
+		this.eventLoopType = elt;
+		thisThreadQueue = new CallbackQueueForOneThread("this thread", this);
+
+		initialize_Platform();
+	}
+
+	void teardown() {
+		thisThreadQueue.teardown;
+		teardown_Platform();
+	}
+
+	private int eventLoopRound = -1; // so things that assume 0 still work eg lastEventLoopRoundTriggered
+
+	version(assert) private bool inLoop;
+	RunOnceResult runOnce(Duration timeout = Duration.max) {
+		version(assert) {
+			assert(!inLoop, "You cannot reenter the event loop from inside the loop. Try moving your work to a callback or task instead.");
+			inLoop = true;
+			scope(exit)
+				inLoop = false;
+		}
+
+		scope(exit) eventLoopRound++;
+
+		auto hadAdditionalWork = runLoopIterationDelegates();
+		auto nextTimeout = processUserModeTimers(timeout, getTimeout ? getTimeout() : 0);
+		if(hadAdditionalWork)
+			nextTimeout = msecs(0);
+		RunOnceResult result;
+
+		if(loopIsFinished(nextTimeout)) {
+			// if runOnce_Platform will infinitely wait, and we are the main thread, that's an exit signal
+			// but what if there's worker threads still going?
+			// FIXME this should prolly be in the thing itself tbh
+			result = RunOnceResult(RunOnceResult.Possibilities.NoWorkToDo);
+		} else {
+			result = runOnce_Platform(nextTimeout);
+		}
+		thisThreadQueue.callback.call();
+		if(this is uiThreadLoop)
+			cleanupQueue.process();
+		return result;
+	}
+
+	private bool loopIsFinished(Duration nextTimeout) {
+		if(eventLoopType == EventLoopType.TaskRunner || eventLoopType == EventLoopType.HelperWorker) {
+			// even if they have nothing on the queue right now, their reason for existing is to
+			// sit there and wait, so they shouldn't exist prematurely
+			return false;
+		}
+		if(anchors.length)
+			return false;
+		// don't need to check userModeTimerQueue.empty because if it wasn't empty, nextTimeout would be finite
+		// similarly, if a timer did go off just now, the nextTimeout would be 0, and if it added a call to the thread
+		// queue, it wouldn't be empty
+		//
+		// taskRoot sees if there's a pending task, which SHOULD be redundant to a registered item or timer, but possible it has some other user-defined trigger too
+		return (nextTimeout == Duration.max && taskRoot is null && getRegisteredItemCount() == 0 && userModeTimerQueue.empty && thisThreadQueue.queue.isEmpty);
+	}
+
+	/++
+		Returns:
+			Duration.max when there is no timeout and you can wait infinitely
+
+			0 or less when you should timeout immediately
+
+			any other value, the duration between now and the target time, wait for as close as you can to this without going UNDER.
+	+/
+	private final Duration processUserModeTimers(Duration maxTimeout, uint timeoutSdpy) {
+		// timeoutSdpy is 0 when it doesn't have one and can thus be infinite
+		Duration timeoutSdpyAsDuration = timeoutSdpy ? msecs(timeoutSdpy) : Duration.max;
+
+		if(timeoutSdpyAsDuration < maxTimeout)
+			maxTimeout = timeoutSdpyAsDuration;
+
+		auto now = MonoTime.currTime;
+
+		while(!userModeTimerQueue.empty) {
+			auto next = userModeTimerQueue.peek();
+			if(next.cancelled) {
+				auto timer = userModeTimerQueue.getAndRemoveNext();
+			} else if(next.dueTime <= now) {
+				auto timer = userModeTimerQueue.getAndRemoveNext();
+				timer.trigger(now);
+				maxTimeout = 0.msecs; // if something actually ran, we want to go through another round of the loop since it might have changed the until state and we don't wanna be blocked in the OS loop before checking it again. but we also don't want timers triggering other timers immediately without at least checking the OS loop.
+			} else {
+				auto diff = next.dueTime - now;
+				if(diff < maxTimeout)
+					maxTimeout = diff;
+				break;
+			}
+		}
+
+		return maxTimeout;
+	}
+
+	version(EmptyEventLoop) RunOnceResult runOnce_Platform(Duration timeout = Duration.max) { return RunOnceResult(RunOnceResult.Possibilities.NoWorkToDo); }
 	version(EmptyCoreEvent)
 	{
 		UnregisterToken addCallbackOnFdReadable(int fd, CallbackHelper cb){return typeof(return).init;}
-		RearmToken addCallbackOnFdReadableOneShot(int fd, CallbackHelper cb){return typeof(return).init;}
-		RearmToken addCallbackOnFdWritableOneShot(int fd, CallbackHelper cb){return typeof(return).init;}
-		private void rearmFd(RearmToken token) {}
+		UnregisterToken registerFd_Platform(int fd, CallbackHelper cb) { return typeof(return).init; }
 	}
 
+	void onNextTick(void delegate() dg) {
+		thisThreadQueue.enqueue(UserModeCallback( dg ));
+	}
 
 	private {
-		static struct LoopIterationDelegate {
-			void delegate() dg;
-			uint flags;
-		}
-		LoopIterationDelegate[] loopIterationDelegates;
+		bool delegate()[] loopIterationDelegates;
 
-		void runLoopIterationDelegates(bool isAfter) {
-			foreach(lid; loopIterationDelegates)
-				if((!isAfter && (lid.flags & 1)) || (isAfter && (lid.flags & 2)))
-					lid.dg();
+		bool runLoopIterationDelegates() {
+			bool didAny = false;
+			foreach(dg; loopIterationDelegates)
+				didAny = dg() || didAny;
+			return didAny;
 		}
 	}
 
-	UnregisterToken addDelegateOnLoopIteration(void delegate() dg, uint timingFlags) {
-		loopIterationDelegates ~= LoopIterationDelegate(dg, timingFlags);
+	override UnregisterToken addDelegateOnLoopIteration(bool delegate() dg) {
+		loopIterationDelegates ~= dg;
 		UnregisterToken ut;
 		ut.impl = this;
 		ut.dg = dg;
 		return ut;
 	}
 
-	void unregisterDg(void delegate() dg) {
-		LoopIterationDelegate[] toKeep;
-		foreach(lid; loopIterationDelegates) {
-			if(lid.dg !is dg) {
-				toKeep ~= lid;
+	void unregisterLoopIterationDelegate(bool delegate() dg) {
+		foreach(idx, savedDg; loopIterationDelegates) {
+			if(savedDg is dg) {
+				loopIterationDelegates[idx] = loopIterationDelegates[$ - 1];
+				loopIterationDelegates = loopIterationDelegates[0 .. $ -1];
+				loopIterationDelegates.assumeSafeAppend();
+				break;
 			}
 		}
-		loopIterationDelegates = toKeep;
 	}
 
 	version(Arsd_core_dispatch) {
+		//private NSRunLoop ttrl;
 
-		private NSRunLoop ttrl;
-
-		private this() {
-			ttrl = NSRunLoop.currentRunLoop;
+		private CallbackHelper signalCallbackHelper;
+		private dispatch_source_t[] signalDispatchSources;
+		private void queueSignal() {
+			onNextTick(toDelegate(&signalReader));
 		}
+		void initialize_PlatformUiThread() {
+			//ttrl = NSRunLoop.currentRunLoop;
 
-			// FIXME: this lies!! it runs until completion
-		RunOnceResult runOnce(Duration timeout = Duration.max) {
-			scope(exit) eventLoopRound++;
+			signalCallbackHelper = new CallbackHelper(&queueSignal, false);
 
-			// FIXME: autorelease pool
-
-			if(false /*isWorker*/) {
-				runLoopIterationDelegates(false);
-
-				// FIXME: timeout is wrong
-				auto retValue = ttrl.runMode(NSDefaultRunLoopMode, /+beforeDate:+/ NSDate.distantFuture);
-				if(retValue == false)
-					throw new Exception("could not start run loop");
-
-				runLoopIterationDelegates(true);
-
-				// NSApp.run();
-				// exitApplication();
-				//return RunOnceResult(RunOnceResult.Possibilities.GlobalExit);
-				return RunOnceResult(RunOnceResult.Possibilities.CarryOn);
-			} else {
-				// ui thread needs to pump nsapp events...
-				runLoopIterationDelegates(false);
-
-				auto timeoutNs = NSDate.distantFuture; // FIXME timeout here, future means no timeout
-
-				again:
-				NSEvent event = NSApp.nextEventMatchingMask(
-					NSEventMask.NSEventMaskAny,
-					timeoutNs,
-					NSDefaultRunLoopMode,
-					true
-				);
-				if(event !is null) {
-					NSApp.sendEvent(event);
-					timeoutNs = NSDate.distantPast; // only keep going if it won't block; we just want to clear the queue
-					goto again;
-				}
-
-				runLoopIterationDelegates(true);
-				return RunOnceResult(RunOnceResult.Possibilities.CarryOn);
+			foreach(signum; speciallyHandledSignals) {
+				auto ds = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, signum, 0, dispatch_get_main_queue());
+				dispatch_source_set_event_handler(ds, signalCallbackHelper.asObjcBlockWithRecurringBehavior());
+				dispatch_activate(ds);
+				signalDispatchSources ~= ds;
 			}
 		}
 
-		UnregisterToken addCallbackOnFdReadable(int fd, CallbackHelper cb) {
-			auto input_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, dispatch_get_main_queue());
-			// FIXME: can the GC reap this prematurely?
-			auto b = block(() {
-				cb.call();
-			});
-			// FIXME: should prolly free it eventually idk
-			import core.memory;
-			GC.addRoot(b);
-
-			dispatch_source_set_event_handler(input_src, b);
-			// dispatch_source_set_cancel_handler(input_src,  ^{ close(my_file); });
-			dispatch_resume(input_src);
-
-			return UnregisterToken(this, fd, cb);
-
+		void teardown_PlatformUiThread() {
+			foreach(ds; signalDispatchSources) {
+				dispatch_source_cancel(ds);
+				dispatch_release(ds);
+			}
+			signalDispatchSources = signalDispatchSources[0 .. $];
+			signalDispatchSources.assumeSafeAppend;
+			signalCallbackHelper = null;
 		}
-		RearmToken addCallbackOnFdReadableOneShot(int fd, CallbackHelper cb) {
-			throw new NotYetImplementedException();
+
+		void wake_PlatformUiThread() {
+			// FIXME: this only wakes the ui thread specifically, what about other threads with event loops like our workers?
+			NSApp.postEvent(
+				NSEvent.otherEventWithType(
+					NSEventType.applicationDefined,
+					NSMakePoint(0, 0),
+					cast(NSEventModifierFlags) 0,
+					1.0, // FIXME: timestamp
+					0,
+					null,
+					0,
+					0,
+					0
+				),
+				false
+			);
 		}
-		RearmToken addCallbackOnFdWritableOneShot(int fd, CallbackHelper cb) {
-			throw new NotYetImplementedException();
-		}
-		private void rearmFd(RearmToken token) {
-			if(token.readable)
-				cast(void) addCallbackOnFdReadableOneShot(token.fd, token.cb);
+
+
+		RunOnceResult runOnce_PlatformUiThread(Duration timeout) {
+			NSDate nextTimeout;
+			if(timeout == Duration.max)
+				nextTimeout = NSDate.distantFuture;
+			else if(timeout <= msecs(0))
+				nextTimeout = NSDate.distantPast;
 			else
-				cast(void) addCallbackOnFdWritableOneShot(token.fd, token.cb);
+				nextTimeout = NSDate.alloc.initWithTimeIntervalSinceNow(cast(double) timeout.total!"msecs" / 1000.0);
+
+			// auto retValue = ttrl.runMode(NSDefaultRunLoopMode, /+beforeDate:+/ nextTimeout);
+			again:
+			NSEvent event = NSApp.nextEventMatchingMask(
+				NSEventMask.NSEventMaskAny,
+				nextTimeout,
+				NSDefaultRunLoopMode,
+				true
+			);
+			if(event !is null) {
+				NSApp.sendEvent(event);
+				nextTimeout = NSDate.distantPast; // only keep going if it won't block; we just want to clear the queue
+
+				goto again;
+			}
+
+			return RunOnceResult(RunOnceResult.Possibilities.CarryOn);
+		}
+
+		UnregisterToken registerFd_PlatformUiThread(int fd) {
+			return UnregisterToken(this, fd);
 		}
 	}
 
@@ -8456,34 +9799,106 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 		// this thread apc dispatches go as a custom event to the queue
 		// the other queues go through one byte at a time pipes (barf). freebsd 13 and newest nbsd have eventfd too tho so maybe i can use them but the other kqueue systems don't.
 
-		RunOnceResult runOnce(Duration timeout = Duration.max) {
-			scope(exit) eventLoopRound++;
+		private int kqueuefd = -1;
 
-			runLoopIterationDelegates(false);
+		void initialize_Platform() {
+			version(Arsd_core_dispatch)
+			if(this.eventLoopType == EventLoopType.Ui)
+				return initialize_PlatformUiThread();
+
+			kqueuefd = ErrnoEnforce!kqueue();
+			setCloExec(kqueuefd); // FIXME O_CLOEXEC
+
+			if(kqueueGlobalFd[0] == -1) {
+				import core.sys.posix.unistd;
+				pipe(kqueueGlobalFd);
+				setCloExec(kqueueGlobalFd[0]);
+				setCloExec(kqueueGlobalFd[1]);
+
+				makeNonBlocking(kqueueGlobalFd[0]);
+				makeNonBlocking(kqueueGlobalFd[1]);
+			}
+
+			kevent_t ev;
+
+			foreach(signum; speciallyHandledSignals) {
+				EV_SET(&ev, signum, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, 0, 0, null);
+				ErrnoEnforce!kevent(kqueuefd, &ev, 1, null, 0, null);
+			}
+
+			globalEventSent = new CallbackHelper(&readGlobalEvent);
+			EV_SET(&ev, kqueueGlobalFd[0], EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, cast(void*) globalEventSent);
+			ErrnoEnforce!kevent(kqueuefd, &ev, 1, null, 0, null);
+
+			EV_SET(&ev, 0 /* arbitrary id */, EVFILT_USER, EV_ADD | EV_ENABLE | EV_DISPATCH, 0, 0, null);
+			ErrnoEnforce!kevent(kqueuefd, &ev, 1, null, 0, null);
+
+			if(eventLoopType == EventLoopType.TaskRunner)
+				cast(void) addCallbackOnFdReadable(runInTaskRunnerQueue.fd[0], runInTaskRunnerQueue.callback);
+			else if(eventLoopType == EventLoopType.HelperWorker)
+				cast(void) addCallbackOnFdReadable(runInHelperThreadQueue.fd[0], runInHelperThreadQueue.callback);
+		}
+
+		void teardown_Platform() {
+			version(Arsd_core_dispatch)
+			if(this.eventLoopType == EventLoopType.Ui)
+				return teardown_PlatformUiThread();
+		}
+
+		void wake() {
+			version(Arsd_core_dispatch)
+			if(this.eventLoopType == EventLoopType.Ui)
+				return wake_PlatformUiThread();
+
+			kevent_t ev;
+
+			EV_SET(&ev, 0 /* arbitrary id */, EVFILT_USER, EV_ADD | EV_ENABLE | EV_DISPATCH, NOTE_TRIGGER, 0, null);
+			ErrnoEnforce!kevent(kqueuefd, &ev, 1, null, 0, null);
+		}
+
+		RunOnceResult runOnce_Platform(Duration timeout) {
+			version(Arsd_core_dispatch)
+			if(this.eventLoopType == EventLoopType.Ui)
+				return runOnce_PlatformUiThread(timeout);
+
+			timespec timespecBuffer;
+			timespec* nextTimeout;
+
+			if(timeout == Duration.max) {
+				nextTimeout = null;
+			} else if(timeout <= msecs(0)) {
+				timespecBuffer.tv_sec = 0;
+				timespecBuffer.tv_nsec = 0;
+				nextTimeout = &timespecBuffer;
+			} else {
+				auto msecs = timeout.total!"msecs";
+				timespecBuffer.tv_sec = msecs / 1000;
+				timespecBuffer.tv_nsec = (msecs % 1000) * 1_000_000;
+				nextTimeout = &timespecBuffer;
+			}
 
 			kevent_t[16] ev;
-			//timespec tout = timespec(1, 0);
-			auto nev = kevent(kqueuefd, null, 0, ev.ptr, ev.length, null/*&tout*/);
+			auto nev = kevent(kqueuefd, null, 0, ev.ptr, ev.length, nextTimeout);
 			if(nev == -1) {
-				// FIXME: EINTR
-				throw new SystemApiException("kevent", errno);
+				if(errno == EINTR)
+					// we could check the signals here, but since we subscribed to them we'll check below when the filter comes through anyway
+					return RunOnceResult(RunOnceResult.Possibilities.Interrupted);
+				else
+					throw new SystemApiException("kevent", errno);
 			} else if(nev == 0) {
-				// timeout
+				// timeout, handled outside the platform loop so just return
 			} else {
 				foreach(event; ev[0 .. nev]) {
 					if(event.filter == EVFILT_SIGNAL) {
-						// FIXME: I could prolly do this better tbh
-						markSignalOccurred(cast(int) event.ident);
-						signalChecker();
+						signalReader();
 					} else {
 						// FIXME: event.filter more specific?
 						CallbackHelper cb = cast(CallbackHelper) event.udata;
-						cb.call();
+						if(cb)
+							cb.call();
 					}
 				}
 			}
-
-			runLoopIterationDelegates(true);
 
 			return RunOnceResult(RunOnceResult.Possibilities.CarryOn);
 		}
@@ -8491,42 +9906,14 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 		// FIXME: idk how to make one event that multiple kqueues can listen to w/o being shared
 		// maybe a shared kqueue could work that the thread kqueue listen to (which i rejected for
 		// epoll cuz it caused thundering herd problems but maybe it'd work here)
+		// some newer bsds support the event_fd same as linux tho
 
-		UnregisterToken addCallbackOnFdReadable(int fd, CallbackHelper cb) {
-			kevent_t ev;
+		UnregisterToken registerFd_Platform(int fd) {
+			version(Arsd_core_dispatch)
+			if(this.eventLoopType == EventLoopType.Ui)
+				return registerFd_PlatformUiThread(fd);
 
-			EV_SET(&ev, fd, EVFILT_READ, EV_ADD | EV_ENABLE/* | EV_ONESHOT*/, 0, 0, cast(void*) cb);
-
-			ErrnoEnforce!kevent(kqueuefd, &ev, 1, null, 0, null);
-
-			return UnregisterToken(this, fd, cb);
-		}
-
-		RearmToken addCallbackOnFdReadableOneShot(int fd, CallbackHelper cb) {
-			kevent_t ev;
-
-			EV_SET(&ev, fd, EVFILT_READ, EV_ADD | EV_ENABLE/* | EV_ONESHOT*/, 0, 0, cast(void*) cb);
-
-			ErrnoEnforce!kevent(kqueuefd, &ev, 1, null, 0, null);
-
-			return RearmToken(true, this, fd, cb, 0);
-		}
-
-		RearmToken addCallbackOnFdWritableOneShot(int fd, CallbackHelper cb) {
-			kevent_t ev;
-
-			EV_SET(&ev, fd, EVFILT_WRITE, EV_ADD | EV_ENABLE/* | EV_ONESHOT*/, 0, 0, cast(void*) cb);
-
-			ErrnoEnforce!kevent(kqueuefd, &ev, 1, null, 0, null);
-
-			return RearmToken(false, this, fd, cb, 0);
-		}
-
-		private void rearmFd(RearmToken token) {
-			if(token.readable)
-				cast(void) addCallbackOnFdReadableOneShot(token.fd, token.cb);
-			else
-				cast(void) addCallbackOnFdWritableOneShot(token.fd, token.cb);
+			return UnregisterToken(this, fd);
 		}
 
 		private void triggerGlobalEvent() {
@@ -8534,33 +9921,6 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 			import core.sys.posix.unistd;
 			write(kqueueGlobalFd[1], &a, 1);
 		}
-
-		private this() {
-			kqueuefd = ErrnoEnforce!kqueue();
-			setCloExec(kqueuefd); // FIXME O_CLOEXEC
-
-			if(kqueueGlobalFd[0] == 0) {
-				import core.sys.posix.unistd;
-				pipe(kqueueGlobalFd);
-				setCloExec(kqueueGlobalFd[0]);
-				setCloExec(kqueueGlobalFd[1]);
-
-				signal(SIGINT, SIG_IGN); // FIXME
-			}
-
-			kevent_t ev;
-
-			EV_SET(&ev, SIGCHLD, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, 0, 0, null);
-			ErrnoEnforce!kevent(kqueuefd, &ev, 1, null, 0, null);
-			EV_SET(&ev, SIGINT, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, 0, 0, null);
-			ErrnoEnforce!kevent(kqueuefd, &ev, 1, null, 0, null);
-
-			globalEventSent = new CallbackHelper(&readGlobalEvent);
-			EV_SET(&ev, kqueueGlobalFd[0], EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, cast(void*) globalEventSent);
-			ErrnoEnforce!kevent(kqueuefd, &ev, 1, null, 0, null);
-		}
-
-		private int kqueuefd = -1;
 
 		private CallbackHelper globalEventSent;
 		void readGlobalEvent() {
@@ -8573,7 +9933,7 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 			// FIXME: the thread is woken up, now we need to check the circualr buffer queue
 		}
 
-		private __gshared int[2] kqueueGlobalFd;
+		private __gshared int[2] kqueueGlobalFd = -1;
 	}
 
 	/+
@@ -8600,50 +9960,148 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 	version(Arsd_core_windows) {
 		// all event loops share the one iocp, Windows
 		// manages how to do it
-		__gshared HANDLE iocpTaskRunners;
-		__gshared HANDLE iocpWorkers;
-
 		HANDLE[] handles;
 		CallbackHelper[] handlesCbs;
 
-		void unregisterHandle(HANDLE handle, CallbackHelper cb) {
-			foreach(idx, h; handles)
-				if(h is handle && handlesCbs[idx] is cb) {
-					handles[idx] = handles[$-1];
-					handles = handles[0 .. $-1].assumeSafeAppend;
+		HANDLE threadHandle;
 
-					handlesCbs[idx] = handlesCbs[$-1];
-					handlesCbs = handlesCbs[0 .. $-1].assumeSafeAppend;
-				}
+		private static extern(Windows)
+		int ctrlCHandler(DWORD dwCtrlType) nothrow {
+			if(!uiThreadLoop)
+				return false;
+			try
+			switch(dwCtrlType) {
+				case 0: // CTRL_C_EVENT
+					// similar to Unix SIGINT
+					uiThreadLoop.onNextTick(&uiThreadLoop.sigIntHappened);
+					return true;
+				case 1: // CTRL_BREAK_EVENT
+					// idk the convention but im going to treat it similarly to SIGQUIT
+					uiThreadLoop.onNextTick(&uiThreadLoop.sigQuitHappened);
+					return true;
+				case 2: // CTRL_CLOSE_EVENT
+					// similar to a Unix SIGHUP
+					uiThreadLoop.onNextTick(&uiThreadLoop.sigHupHappened);
+					return true;
+				case 5: // CTRL_LOGOFF_EVENT
+				case 6: // CTRL_SHUTDOWN_EVENT
+				default:
+					// FIXME: some better idea?
+					ExitProcess(1);
+					return false;
+			}
+			catch(Exception e) { assert(0, e.toString()); }
 		}
 
-		UnregisterToken addCallbackOnHandleReady(HANDLE handle, CallbackHelper cb) {
-			handles ~= handle;
-			handlesCbs ~= cb;
+		void sigIntHappened() {
+			debug printEventLoopDebugReport();
+			if(!forwardSigIntToTasks())
+				ExitProcess(3);
+		}
 
-			return UnregisterToken(this, handle, cb);
+		void sigQuitHappened() {
+			ExitProcess(2);
+		}
+
+		void sigHupHappened() {
+			if(!forwardSigHupToTasks())
+				ExitProcess(4);
+		}
+
+		void initialize_Platform() {
+			Win32Enforce!DuplicateHandle(
+				GetCurrentProcess(),
+				GetCurrentThread(),
+				GetCurrentProcess(),
+				&this.threadHandle,
+				0,
+				false,
+				DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS
+			);
+
+			if(eventLoopType == EventLoopType.Ui) {
+				SetConsoleCtrlHandler(&ctrlCHandler, true);
+				arsdCoreSignalHandlersInstalled = true;
+			}
+		}
+
+		void teardown_Platform() {
+			SetConsoleCtrlHandler(&ctrlCHandler, false);
+			arsdCoreSignalHandlersInstalled = false;
+			Win32Enforce!CloseHandle(threadHandle);
+		}
+
+		void wake() {
+			extern(Windows) static void apc(ULONG_PTR param) {
+				// the APC doesn't actually DO anything; the callback is already queued
+				// and the APC's job is really just to wake up the event loop, so the callback
+				// will be processed outside the OS
+			}
+			Win32Enforce!QueueUserAPC(&apc, threadHandle, 0);
 		}
 
 		// i think to terminate i just have to post the message at least once for every thread i know about, maybe a few more times for threads i don't know about.
+		RunOnceResult runOnce_Platform(Duration timeout) {
+			UINT nextTimeout;
+			if(timeout == Duration.max) {
+				nextTimeout = INFINITE;
+			} else if(timeout <= msecs(0)) {
+				nextTimeout = 0;
+			} else {
+				auto m = timeout.total!"msecs";
+				if(m >= int.max)
+					nextTimeout = int.max;
+				else
+					nextTimeout = cast(uint) m;
+			}
 
-		bool isWorker; // if it is a worker we wait on the iocp, if not we wait on msg
+			if(eventLoopType == EventLoopType.TaskRunner) {
+				/+
+				void* key;
+				OVERLAPPED* overlapped;
+				DWORD bytes;
+				+/
 
-		RunOnceResult runOnce(Duration timeout = Duration.max) {
-			scope(exit) eventLoopRound++;
+				OVERLAPPED_ENTRY[1] overlappedEntries;
+				ULONG entriesRemoved;
 
-			runLoopIterationDelegates(false);
+				assert(runInTaskRunnerQueue);
+				assert(runInTaskRunnerQueue.iocp);
+				//if(GetQueuedCompletionStatus(runInTaskRunnerQueue.iocp, &bytes, cast(PULONG_PTR) &key, &overlapped, nextTimeout)) {
+				//writeln("waiting ", cast(void*) runInTaskRunnerQueue.iocp, ".......", nextTimeout);
+				if(GetQueuedCompletionStatusEx(runInTaskRunnerQueue.iocp, overlappedEntries.ptr, overlappedEntries.length, &entriesRemoved, nextTimeout, true)) {
+					foreach(entry; overlappedEntries[0 .. entriesRemoved]) {
+						//writeln(entry.lpOverlapped, " ", entry.dwNumberOfBytesTransferred, " ", entry.lpCompletionKey);
+						if(entry.lpOverlapped is null && entry.dwNumberOfBytesTransferred == 0 && entry.lpCompletionKey == 0) {
+							runInTaskRunnerQueue.callback.call();
+						} else if(entry.lpCompletionKey) {
+							entry.lpOverlapped.hEvent = cast(void*) entry.dwNumberOfBytesTransferred;
+							auto cb = cast(CallbackHelper) cast(void*) entry.lpCompletionKey;
+							cb.call();
 
-			if(isWorker) {
+						}
+					}
+				} else {
+					auto error = GetLastError();
+					if(error == WAIT_IO_COMPLETION || error == WAIT_TIMEOUT) {
+						// intentionally blank, we will let the APC do its thing
+					} else {
+						throw new WindowsApiException("GetQueuedCompletionStatusEx", GetLastError());
+					}
+
+				}
+				// else if it returns false, GetLastError() == WAIT_IO_COMPLETION means an APC happened
+				// other errors means we might wanna throw.
+
+				return RunOnceResult(RunOnceResult.Possibilities.CarryOn);
+
 				// this function is only supported on Windows Vista and up, so using this
 				// means dropping support for XP.
 				//GetQueuedCompletionStatusEx();
-				assert(0); // FIXME
 			} else {
-				auto wto = getTimeout ? getTimeout() : 0;
-
 				auto waitResult = MsgWaitForMultipleObjectsEx(
 					cast(int) handles.length, handles.ptr,
-					(wto == 0 ? INFINITE : wto), /* timeout */
+					nextTimeout, /* timeout */
 					0x04FF, /* QS_ALLINPUT */
 					0x0002 /* MWMO_ALERTABLE */ | 0x0004 /* MWMO_INPUTAVAILABLE */);
 
@@ -8674,7 +10132,7 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 				} else if(waitResult == 0x000000C0L /* WAIT_IO_COMPLETION */) {
 					SleepEx(0, true); // I call this to give it a chance to do stuff like async io
 				} else if(waitResult == 258L /* WAIT_TIMEOUT */) {
-					// timeout, should never happen since we aren't using it
+					// timeout, we will process timeouts at the start of the loop regardless
 				} else if(waitResult == 0xFFFFFFFF) {
 						// failed
 						throw new WindowsApiException("MsgWaitForMultipleObjectsEx", GetLastError());
@@ -8683,23 +10141,408 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 				}
 			}
 
-			runLoopIterationDelegates(true);
-
 			return RunOnceResult(RunOnceResult.Possibilities.CarryOn);
+		}
+
+		private static extern(Windows) void tpWaitHandler(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WAIT tpw, TP_WAIT_RESULT waitResult) {
+			// we never time out so no need to check that
+			CallbackHelper callback = cast(CallbackHelper) context;
+			// FIXME: if this throws, the program crashes fairly inelegantly and you need a debugger to clue into as to why. do we want to do something else?
+			// only reason it should throw is if the queue is full which should be rare af but still it can happen.
+			callback.targetLoop.onNextTick(&callback.callAfterBeingQueuedFromThreadpoolWait);
+		}
+
+		void unregisterHandle(HANDLE handle, CallbackHelper cb) {
+			if(cb.threadpoolWait) {
+				if(cb.threadpoolWait) {
+					CloseThreadpoolWait(cb.threadpoolWait);
+					cb.threadpoolWait = null;
+				}
+			} else {
+				foreach(idx, h; handles)
+					if(h is handle && handlesCbs[idx] is cb) {
+						handles[idx] = handles[$-1];
+						handles = handles[0 .. $-1].assumeSafeAppend;
+
+						handlesCbs[idx] = handlesCbs[$-1];
+						handlesCbs = handlesCbs[0 .. $-1].assumeSafeAppend;
+					}
+			}
+		}
+
+		// FIXME: this needs to set a threadpool wait to queue an APC if we are an i/o worker
+		// (GetQueuedCompletionStatusEx thread) cuz it never waits on objects without that.
+		// tbh maybe it should just always do it that way.
+		UnregisterToken addCallbackOnHandleReady(HANDLE handle, CallbackHelper cb) {
+			// we should not be calling this twice
+			assert(cb.threadpoolWait is null);
+			assert(cb.threadpoolWaitingOnHandle is null);
+			assert(cb.targetLoop is null);
+
+			assert(handle !is null);
+
+			auto tpw = CreateThreadpoolWait(&tpWaitHandler, cast(void*) cb, null); // returns null on failure
+			if(tpw is null)
+				throw new WindowsApiException("CreateThreadpoolWait", GetLastError());
+
+			cb.threadpoolWait = tpw;
+			cb.threadpoolWaitingOnHandle = handle;
+			cb.targetLoop = this;
+
+			SetThreadpoolWait(tpw, handle, null);
+
+			/+
+			handles ~= handle;
+			handlesCbs ~= cb;
+			+/
+
+			return UnregisterToken(this, handle, cb);
 		}
 	}
 
+	version(Arsd_core_epoll) {
+
+		import core.sys.linux.epoll;
+		import core.sys.linux.sys.inotify;
+		import core.sys.linux.sys.eventfd;
+
+		int epollfd = -1;
+		int wakeFd = -1;
+
+		int inotifyfd = -1;
+		ICoreEventLoop.UnregisterToken inotifyToken;
+		CallbackHelper inotifycb;
+		FileWatchImpl[int] watchMappings;
+
+		int getInotifyFd() {
+			// inotify is initialized lazily, thus separate from the other initialize platform stuff
+			if(inotifyfd == -1) {
+				inotifyfd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+				if(inotifyfd == -1)
+					throw new SystemApiException("inotify_init1", errno);
+
+				inotifycb = new CallbackHelper(() { FileWatchImpl.inotifyReady(this); }, false );
+				inotifyToken = this.addCallbackOnFdReadable(inotifyfd, inotifycb);
+			}
+
+			return inotifyfd;
+		}
+
+		void initialize_Platform() {
+			assert(epollfd == -1, "initialized twice");
+
+			epollfd = epoll_create1(EPOLL_CLOEXEC);
+
+			wakeFd = ErrnoEnforce!eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+
+			// FIXME: ensure UI events get top priority
+
+			// global listeners
+
+			// FIXME: i should prolly keep the tokens and release them when tearing down.
+			//cast(void) addCallbackOnFdReadable(signalEventFd, signalReaderCallback);
+			final switch(eventLoopType) {
+				case EventLoopType.AdHoc:
+				case EventLoopType.Ui:
+					// worker threads shouldn't be doing the signals, only the ui thread runs those handlers
+
+					// not using addCallbackOnFdReadable because these shouldn't actually anchor the loop, they're
+					// just internal details
+					epoll_event event;
+					event.data.ptr = cast(void*) signalReaderCallback;
+					event.events = EPOLLIN;
+					assert(signalEventFd != -1);
+					ErrnoEnforce!epoll_ctl(epollfd, EPOLL_CTL_ADD, signalEventFd, &event);
+				break;
+				case EventLoopType.TaskRunner:
+					cast(void) addCallbackOnFdReadable(runInTaskRunnerQueue.fd, runInTaskRunnerQueue.callback);
+					runInTaskRunnerQueue.callback.addref();
+				break;
+				case EventLoopType.HelperWorker:
+					cast(void) addCallbackOnFdReadable(runInHelperThreadQueue.fd, runInHelperThreadQueue.callback);
+					runInHelperThreadQueue.callback.addref();
+				break;
+			}
+
+			// local listener
+			{
+			// ditto on not using addCallbackOnFdReadable
+			epoll_event event;
+			event.data.ptr = cast(void*) new CallbackHelper(&wokenDrainer);
+			event.events = EPOLLIN;
+			ErrnoEnforce!epoll_ctl(epollfd, EPOLL_CTL_ADD, wakeFd, &event);
+			}
+			// cast(void) addCallbackOnFdReadable(wakeFd, new CallbackHelper(&wokenDrainer));
+		}
+
+		void teardown_Platform() {
+			import core.sys.posix.fcntl;
+			import core.sys.posix.unistd;
+
+			if(inotifyfd != -1) {
+				inotifyToken.unregister();
+				close(inotifyfd);
+				inotifyfd = -1;
+				watchMappings = null;
+				inotifycb = null;
+				inotifyToken = typeof(inotifyToken).init;
+			}
+
+			close(epollfd);
+			epollfd = -1;
+
+			close(wakeFd);
+			wakeFd = -1;
+
+			// FIXME: should prolly free anything left in the callback queue, tho those could also be GC managed tbh.
+		}
+
+		void wokenDrainer() {
+			import core.sys.posix.unistd;
+			ulong number;
+			auto ret = read(wakeFd, &number, number.sizeof);
+			// this SHOULD never block because it is ONLY called in response to wake and can only ever be read by this thread (though it can be set by others)
+			assert(ret == ulong.sizeof);
+
+			thisThreadQueue.callback.call();
+		}
+
+		void wake() {
+			import core.sys.posix.unistd;
+			ulong number = 1;
+			auto ret = write(wakeFd, &number, number.sizeof);
+			assert(ret == ulong.sizeof);
+		}
+
+		// the any thread poll is just registered in the this thread poll w/ exclusive. nobody actaully epoll_waits
+		// on the global one directly.
+
+		RunOnceResult runOnce_Platform(Duration timeout) {
+			int nextTimeout;
+			if(timeout == Duration.max) {
+				nextTimeout = -1;
+			} else if(timeout <= msecs(0)) {
+				nextTimeout = 0;
+			} else {
+				auto m = timeout.total!"msecs";
+				if(m >= int.max)
+					nextTimeout = int.max;
+				else
+					nextTimeout = cast(int) m;
+			}
+
+			epoll_event[16] events;
+			// https://stackoverflow.com/questions/52976152/tcp-when-is-epollhup-generated
+			auto ret = epoll_wait(epollfd, events.ptr, cast(int) events.length, nextTimeout);
+			if(ret == -1) {
+				import core.stdc.errno;
+				if(errno == EINTR) {
+					// we could check the signals here, but since we subscribed to them we'll check below when the event fd comes up
+					return RunOnceResult(RunOnceResult.Possibilities.Interrupted);
+				}
+				throw new ErrnoApiException("epoll_wait", errno);
+			} else if(ret == 0) {
+				// timeout, will be handled a level higher so just carry on
+			} else {
+				// loop events and call associated callbacks
+				foreach(event; events[0 .. ret]) {
+					auto flags = event.events;
+					auto cbObject = cast(CallbackHelper) event.data.ptr;
+
+					// FIXME: or if it is an error...
+					// EPOLLERR - write end of pipe when read end closed or other error. and EPOLLHUP - terminal hangup or read end when write end close (but it will give 0 reading after that soon anyway)
+
+					assert(cbObject !is null);
+					cbObject.call();
+				}
+			}
+
+			return RunOnceResult(RunOnceResult.Possibilities.CarryOn);
+		}
+
+
+		/+ // i call it explicitly at the thread exit instead, but worker threads aren't really supposed to exit generally speaking till process done anyway
+		static ~this() {
+			teardown();
+		}
+		+/
+
+		// building blocks for low-level integration with the loop
+
+		UnregisterToken registerFd_Platform(int fd) {
+			epoll_event event;
+
+			CallbackHelper cbObject;
+			cbObject = new CallbackHelper(() {
+				// if an error happens, we need to do SOMETHING, even if there's no listener or else we get stuck in mystery problems. don't want to close the file; whomever tried to add it to the loop must still have a reference to it, but we don't want to do absolutely nothing.
+				debug {
+					if(auto ri = fd in registeredItems)
+						writeln("epoll hup/err on ", *ri);
+					else
+						writeln("epoll hup/err on ", fd);
+				}
+
+				// FIXME: this cbObject leaks as nobody ever frees it when we unsubscribe. all needs fixing
+			});
+
+			event.data.ptr = cast(void*) cbObject;
+			// EPOLLEXCLUSIVE can only be used on add, then it disables mod.
+			// so it needs special treatment here. ugh.
+			//
+			// and ET is important here becasue error and hup can still happen and we don't want that to trigger too much until someone actually subscribes
+			event.events = EPOLLET | EPOLLERR;// | EPOLLEXCLUSIVE;
+			if(epoll_ctl(epollfd, EPOLL_CTL_ADD, fd, &event) == -1)
+				throw new ErrnoApiException("epoll_ctl", errno);
+
+			return UnregisterToken(this, fd);
+		}
+
+		// Disk files will have to be sent as messages to a worker to do the read and report back a completion packet.
+	}
+
+	// signal stuff
 	version(Posix) {
 		private __gshared uint sigChildHappened = 0;
-		private __gshared uint sigIntrHappened = 0;
+		private __gshared uint sigIntHappened = 0;
+		private __gshared uint sigTermHappened = 0;
+		private __gshared uint sigHupHappened = 0;
 
-		static void signalChecker() {
+		/++
+			Informs the arsd.core system that the given signal happened. You can call this from inside a signal handler.
+
+			I try to block signals in all but the ui thread, to ensure it is always delivered there, but it doesn't really matter because all this does is set some global flags then write a wake-up event to the global descriptor, which is only actually read by the ui thread anyway.
+		+/
+		public static void markSignalOccurred(int sigNumber) nothrow {
+			import core.sys.posix.unistd;
+
+			if(sigNumber == SIGCHLD)
+				volatileStore(&sigChildHappened, 1);
+			if(sigNumber == SIGINT)
+				volatileStore(&sigIntHappened, 1);
+			if(sigNumber == SIGTERM)
+				volatileStore(&sigTermHappened, 1);
+			if(sigNumber == SIGHUP)
+				volatileStore(&sigHupHappened, 1);
+
+			if(signalEventFd != -1) {
+				ulong writeValue = 1;
+				write(signalEventFd, &writeValue, writeValue.sizeof);
+			}
+		}
+
+		import core.sys.posix.signal;
+
+		private static immutable int[] speciallyHandledSignals = [SIGCHLD, SIGINT, SIGTERM, SIGHUP];
+		private __gshared sigaction_t[speciallyHandledSignals.length] oldSignalHandlers;
+		private __gshared sigaction_t oldSigPipe; // SIGPIPE gets special treatment because we outright ignore it, we handle errors on write(2) instead
+
+		private __gshared int signalEventFd = -1;
+
+		// this is part of initializing globals, done inside that lock
+		private static void setSignalHandlers() {
+			static extern(C) void interruptHandler(int sigNumber) nothrow {
+				// FIXME: set and restore errno here
+				auto saved = errno;
+				// import core.stdc.stdio; printf("caught signal %d\n", sigNumber);
+				markSignalOccurred(sigNumber);
+				errno = saved;
+			}
+
+			sigaction_t n;
+			n.sa_handler = &interruptHandler;
+			n.sa_mask = cast(sigset_t) 0;
+			n.sa_flags = 0;
+			foreach(idx, signum; speciallyHandledSignals)
+				sigaction(signum, &n, &oldSignalHandlers[idx]);
+
+			n.sa_handler = SIG_IGN;
+			sigaction(SIGPIPE, &n, &oldSigPipe);
+			arsdCoreSignalHandlersInstalled = true;
+		}
+
+		private static void restoreSignalHandlers() {
+			foreach(idx, signum; speciallyHandledSignals)
+				sigaction(signum, &oldSignalHandlers[idx], null);
+			sigaction(SIGPIPE, &oldSigPipe, null);
+			arsdCoreSignalHandlersInstalled = false;
+		}
+
+		/+
+			I want the signal handlers to run in the ui thread itself whenever
+			possible so the workers don't have to deal with as much potential
+			surprising interruptions (even though all the actual handler does
+			is write to a pipe read by the ui thread anyway, i still want it
+			centralized on all levels). worker threads can call this to prepare
+			their way.
+
+			also potentially useful if we use signalfd or kqueue.
+		+/
+		private static void blockSignalsIntendedForUiThread(bool processWide = false) {
+			import core.sys.posix.signal;
+			sigset_t sigset;
+			auto err = sigemptyset(&sigset);
+			assert(!err);
+
+			foreach(signum; speciallyHandledSignals) {
+				err = sigaddset(&sigset, signum); assert(!err);
+			}
+
+			if(processWide)
+				err = sigprocmask(SIG_BLOCK, &sigset, null);
+			else
+				err = pthread_sigmask(SIG_BLOCK, &sigset, null);
+
+			assert(!err);
+		}
+
+		/+
+			UI signals
+				SIGINT - user requested interruption (ctrl+c), not necessarily termination, but if they hit it a bunch of times they prolly want it dead
+				SIGTERM - default `kill` command signal, program should clean up and terminate.
+				SIGHUP - user closed the window holding the program (nowadays), we should cleanup and terminate unless the program is designed to handle backgrounding. daemons traditionally use sighup as "reload config".
+				SIGQUIT - "quit from keyboard" (ctrl+\), default is to dump core and terminate. I'm leaving this one alone/
+
+			Terminal control signals
+				SIGWINCH - resized terminal window
+				SIGCONT - user continuing stopped process from the shell
+				SIGTSTP - user hit ctrl+z, wanting to stop us
+				SIGTTIN - input for background process, default to stop (this means you tried to read from the controlling tty when in the background)
+				SIGTTOU - output for background process, default to stop (this means you tried to write to the controlling tty when in the background, and the shell didn't allow it; shells often override this before execing you)
+
+			Other notable ones but we won't try to touch them
+				SIGKILL - forced kill, we can't catch it.
+				SIGSTOP - stop the program, we can't catch it, but SIGCONT is sent after to continue and we can handle there
+
+				SIGUSR1
+				SIGUSR2
+				SIGRT33
+				SIGRT34
+				SIGRT35
+					druntime GC control signals (USR is the old one, p sure it always RT* now, but it might be dynamically allocated and change)
+					don't want to mess with these.
+
+			If a signal is ignored, that IS inherited by child processes, so any we ignore we want to actually set back.
+			If it is handled though it is reset to default automatically.
+		+/
+		private static void signalReader() {
+			// this is called from the event loop, so the signal restrictions do not apply, but note
+			// the *Happened flags might be modified by a signal while we are inside this function, hence
+			// the cas ops.
+			if(signalEventFd != -1) {
+				import core.sys.posix.unistd;
+				ulong number;
+				read(signalEventFd, &number, number.sizeof);
+			}
+
 			if(cas(&sigChildHappened, 1, 0)) {
 				while(true) { // multiple children could have exited before we processed the notification
 
 					// Means child stopped, terminated, or continued. Not necessarily just terminated!
 
 					import core.sys.posix.sys.wait;
+
+					// FIXME: on linux, i can pull /proc/pid/stat for some info. can waitid() (not waitpid) with WNOWAIT to find the pid to pull the stats before doing waitpid to actually reap it. sigaction can also get pid info but this might be coalesced so waitid is more reliable i think.
+					// on Windows, GetProcessMemoryInfo and GetProcessTimes can be called before i CloseHandle the process.
 
 					int status;
 					auto pid = waitpid(-1, &status, WNOHANG | WUNTRACED | WCONTINUED);
@@ -8724,107 +10567,258 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 				}
 
 			}
-			if(cas(&sigIntrHappened, 1, 0)) {
-				// FIXME
-				import core.stdc.stdlib;
-				exit(0);
+			if(cas(&sigIntHappened, 1, 0)) {
+				auto el = getThisThreadEventLoopImplementation();
+				debug {
+					if(el)
+						el.printEventLoopDebugReport();
+				}
+
+				if(el is null || !el.forwardSigIntToTasks()) {
+					// if nobody handled it, we want to start the cancellation process
+					exitApplication(-SIGINT);
+				}
 			}
-		}
-
-		/++
-			Informs the arsd.core system that the given signal happened. You can call this from inside a signal handler.
-		+/
-		public static void markSignalOccurred(int sigNumber) nothrow {
-			import core.sys.posix.unistd;
-
-			if(sigNumber == SIGCHLD)
-				volatileStore(&sigChildHappened, 1);
-			if(sigNumber == SIGINT)
-				volatileStore(&sigIntrHappened, 1);
-
-			version(Arsd_core_epoll) {
-				ulong writeValue = 1;
-				write(signalPipeFd, &writeValue, writeValue.sizeof);
+			if(cas(&sigHupHappened, 1, 0)) {
+				auto el = getThisThreadEventLoopImplementation();
+				if(el is null || !el.forwardSigHupToTasks()) {
+					// if nobody handled it, we want to start the cancellation process
+					exitApplication(-SIGHUP, 10.seconds);
+				}
 			}
+			if(cas(&sigTermHappened, 1, 0)) {
+				exitApplication(-SIGTERM);
+			}
+
 		}
 	}
 
-	version(Arsd_core_epoll) {
+	bool forwardSigIntToTasks() {
+		bool wasHandledAtAll;
+		auto task = this.taskRoot;
+		while(task) {
+			if(task.callSigIntHandler()) {
+				wasHandledAtAll = true;
+			}
 
-		import core.sys.linux.epoll;
-		import core.sys.linux.sys.eventfd;
+			task = task.next;
+		}
 
-		private this() {
+		return wasHandledAtAll;
+	}
 
+	bool forwardSigHupToTasks() {
+		bool wasHandledAtAll;
+		auto task = this.taskRoot;
+		while(task) {
+			if(task.callSigHupHandler()) {
+				wasHandledAtAll = true;
+			}
+
+			task = task.next;
+		}
+
+		return wasHandledAtAll;
+	}
+
+
+	void cancelAllTasks() {
+		auto task = this.taskRoot;
+		//writeln("************** ", cast(void*) this);
+		while(task) {
+			//writeln("TASK IN ARRAY: ", cast(void*) task);
+			try
+				task.cancel();
+			catch(Throwable t) {}
+
+			task = task.next;
+		}
+	}
+
+	private {
+		private static final class CallbackQueueShared : SynchronizableObject {
+			string name;
+			CallbackHelper callback;
+			SynchronizedCircularBuffer!UserModeCallback queue;
+
+			this(string name) {
+				this.name = name;
+				queue = typeof(queue)(this);
+				callback = new CallbackHelper(&processCallback_Platform);
+				initialize_Platform();
+			}
+
+			void teardown() {
+				teardown_Platform();
+				callback.release();
+			}
+
+			void processCallback() {
+				// only want to do one in the shared case, so other threads can be woken to do the other ones
+				UserModeCallback[1] buffer;
+				foreach(cb; queue.dequeueSeveral(buffer[])) {
+					cb.call();
+				}
+			}
+
+			void enqueue(UserModeCallback cb) {
+				if(queue.enqueue(cb)) {
+					wakeListeners_Platform();
+				} else {
+					throw new ArsdException!"queue is full"(name);
+				}
+			}
+
+
+			version(Arsd_core_windows) {
+				HANDLE iocp = null;
+				void initialize_Platform() {
+					iocp = Win32Enforce!CreateIoCompletionPort(INVALID_HANDLE_VALUE, null, 0, 0);
+				}
+				void teardown_Platform() {
+					if(iocp)
+						CloseHandle(iocp);
+					iocp = null;
+				}
+				void wakeListeners_Platform() {
+					Win32Enforce!PostQueuedCompletionStatus(iocp, 0, 0, null);
+				}
+				void processCallback_Platform() {
+					// the OS takes care if basically everything
+					processCallback();
+				}
+			}
+			version(Arsd_core_epoll) {
+				import core.sys.posix.fcntl;
+				import core.sys.posix.unistd;
+
+				int fd = -1;
+				void initialize_Platform() {
+					fd = ErrnoEnforce!eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE);
+				}
+				void teardown_Platform() {
+					close(fd);
+					fd = -1;
+				}
+
+				void wakeListeners_Platform() {
+					ulong count = 1;
+					ErrnoEnforce!write(fd, &count, count.sizeof);
+				}
+				void processCallback_Platform() {
+					ulong count;
+					auto ret = read(fd, &count, count.sizeof);
+					if(ret == count.sizeof && count)
+						processCallback();
+				}
+			}
+			version(Arsd_core_kqueue) {
+				import core.sys.posix.fcntl;
+				import core.sys.posix.unistd;
+
+				int[2] fd = -1;
+				void initialize_Platform() {
+					pipe(fd);
+					setCloExec(fd[0]);
+					setCloExec(fd[1]);
+					makeNonBlocking(fd[0]);
+					makeNonBlocking(fd[1]);
+				}
+				void teardown_Platform() {
+					close(fd[0]);
+					close(fd[1]);
+					fd[] = -1;
+				}
+
+				void wakeListeners_Platform() {
+					ubyte b;
+					ErrnoEnforce!write(fd[1], &b, b.sizeof);
+				}
+
+				void processCallback_Platform() {
+					ubyte b;
+					auto ret = read(fd[0], &b, b.sizeof);
+					if(ret == 1)
+						processCallback();
+				}
+			}
+		}
+
+		private static final class CallbackQueueForOneThread : SynchronizableObject {
+			string name;
+			CallbackHelper callback;
+			SynchronizedCircularBuffer!UserModeCallback queue;
+			ICoreEventLoop which;
+
+			this(string name, ICoreEventLoop which) {
+				this.name = name;
+				this.which = which;
+				queue = typeof(queue)(this);
+
+				callback = new CallbackHelper(&groupDequeue);
+			}
+
+			void teardown() {
+				callback.release();
+			}
+
+			private/*(this)*/ {
+				// note that anything added to the queue inside the callbacks will NOT be called here,
+				// since it dequeues as a group before calling any. this keeps one task scheduling itself
+				// fro dominating the event loop
+				void groupDequeue() {
+					UserModeCallback[16] buffer;
+					foreach(cb; queue.dequeueSeveral(buffer[])) {
+						cb.call();
+					}
+				}
+			}
+
+			void enqueue(UserModeCallback cb) {
+				if(queue.enqueue(cb)) {
+					which.wake();
+				} else {
+					throw new ArsdException!"queue is full"(name);
+				}
+			}
+		}
+
+		static void ensureGlobalsInitialized() {
 			if(!globalsInitialized) {
 				synchronized {
 					if(!globalsInitialized) {
-						// blocking signals is problematic because it is inherited by child processes
-						// and that can be problematic for general purpose stuff so i use a self pipe
-						// here. though since it is linux, im using an eventfd instead just to notify
-						signalPipeFd = ErrnoEnforce!eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-						signalReaderCallback = new CallbackHelper(&signalReader);
+						version(Arsd_core_epoll) {
+							// blocking signals is problematic because it is inherited by child processes
+							// and that can be problematic for general purpose stuff so i use a self pipe
+							// here. though since it is linux, im using an eventfd instead just to notify
+							signalEventFd = ErrnoEnforce!eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+							signalReaderCallback = new CallbackHelper(&signalReader);
+						}
 
-						runInTaskRunnerQueue = new CallbackQueue("task runners", true);
-						runInHelperThreadQueue = new CallbackQueue("helper threads", true);
+						version(Posix)
+							setSignalHandlers();
 
-						setSignalHandlers();
+						runInTaskRunnerQueue = new CallbackQueueShared("task runners");
+						runInHelperThreadQueue = new CallbackQueueShared("helper threads");
 
 						globalsInitialized = true;
 					}
 				}
 			}
-
-			epollfd = epoll_create1(EPOLL_CLOEXEC);
-
-			// FIXME: ensure UI events get top priority
-
-			// global listeners
-
-			// FIXME: i should prolly keep the tokens and release them when tearing down.
-
-			cast(void) addCallbackOnFdReadable(signalPipeFd, signalReaderCallback);
-			if(true) { // FIXME: if this is a task runner vs helper thread vs ui thread
-				cast(void) addCallbackOnFdReadable(runInTaskRunnerQueue.fd, runInTaskRunnerQueue.callback);
-				runInTaskRunnerQueue.callback.addref();
-			} else {
-				cast(void) addCallbackOnFdReadable(runInHelperThreadQueue.fd, runInHelperThreadQueue.callback);
-				runInHelperThreadQueue.callback.addref();
-			}
-
-			// local listener
-			thisThreadQueue = new CallbackQueue("this thread", false);
-			cast(void) addCallbackOnFdReadable(thisThreadQueue.fd, thisThreadQueue.callback);
-
-			// what are we going to do about timers?
 		}
-
-		void teardown() {
-			import core.sys.posix.fcntl;
-			import core.sys.posix.unistd;
-
-			close(epollfd);
-			epollfd = -1;
-
-			thisThreadQueue.teardown();
-
-			// FIXME: should prolly free anything left in the callback queue, tho those could also be GC managed tbh.
-		}
-
-		/+ // i call it explicitly at the thread exit instead, but worker threads aren't really supposed to exit generally speaking till process done anyway
-		static ~this() {
-			teardown();
-		}
-		+/
 
 		static void teardownGlobals() {
-			import core.sys.posix.fcntl;
-			import core.sys.posix.unistd;
-
 			synchronized {
-				restoreSignalHandlers();
-				close(signalPipeFd);
-				signalReaderCallback.release();
+				version(Posix) {
+					import core.sys.posix.fcntl;
+					import core.sys.posix.unistd;
+					restoreSignalHandlers();
+					if(signalEventFd != -1) {
+						close(signalEventFd);
+						signalReaderCallback.release();
+						signalEventFd = -1;
+					}
+				}
 
 				runInTaskRunnerQueue.teardown();
 				runInHelperThreadQueue.teardown();
@@ -8835,244 +10829,164 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 		}
 
 
-		private static final class CallbackQueue : SynchronizableObject {
-			int fd = -1;
-			string name;
-			CallbackHelper callback;
-			SynchronizedCircularBuffer!CallbackHelper queue;
-
-			this(string name, bool dequeueIsShared) {
-				this.name = name;
-				queue = typeof(queue)(this);
-
-				fd = ErrnoEnforce!eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK | (dequeueIsShared ? EFD_SEMAPHORE : 0));
-
-				callback = new CallbackHelper(dequeueIsShared ? &sharedDequeueCb : &threadLocalDequeueCb);
-			}
-
-			bool resetEvent() {
-				import core.sys.posix.unistd;
-				ulong count;
-				return read(fd, &count, count.sizeof) == count.sizeof;
-			}
-
-			void sharedDequeueCb() {
-				if(resetEvent()) {
-					auto cb = queue.dequeue();
-					cb.call();
-					cb.release();
-				}
-			}
-
-			void threadLocalDequeueCb() {
-				CallbackHelper[16] buffer;
-				foreach(cb; queue.dequeueSeveral(buffer[], () { resetEvent(); })) {
-					cb.call();
-					cb.release();
-				}
-			}
-
-			void enqueue(CallbackHelper cb) {
-				if(queue.enqueue(cb)) {
-					import core.sys.posix.unistd;
-					ulong count = 1;
-					ErrnoEnforce!write(fd, &count, count.sizeof);
-				} else {
-					throw new ArsdException!"queue is full"(name);
-				}
-			}
-
-			void teardown() {
-				import core.sys.posix.fcntl;
-				import core.sys.posix.unistd;
-
-				close(fd);
-				fd = -1;
-
-				callback.release();
-			}
-		}
-
 		// there's a global instance of this we refer back to
-		private __gshared {
+		__gshared {
 			bool globalsInitialized;
 
 			CallbackHelper signalReaderCallback;
 
-			CallbackQueue runInTaskRunnerQueue;
-			CallbackQueue runInHelperThreadQueue;
-
-			int exitEventFd = -1; // FIXME: implement
+			package /* FIXME */ CallbackQueueShared runInTaskRunnerQueue;
+			CallbackQueueShared runInHelperThreadQueue;
 		}
-
-		// and then the local loop
-		private {
-			int epollfd = -1;
-
-			CallbackQueue thisThreadQueue;
-		}
-
-		// signal stuff {
-		import core.sys.posix.signal;
-
-		private __gshared sigaction_t oldSigIntr;
-		private __gshared sigaction_t oldSigChld;
-		private __gshared sigaction_t oldSigPipe;
-
-		private __gshared int signalPipeFd = -1;
-		// sigpipe not important, i handle errors on the writes
-
-		public static void setSignalHandlers() {
-			static extern(C) void interruptHandler(int sigNumber) nothrow {
-				markSignalOccurred(sigNumber);
-
-				/+
-				// calling the old handler is non-trivial since there can be ignore
-				// or default or a plain handler or a sigaction 3 arg handler and i
-				// i don't think it is worth teh complication
-				sigaction_t* oldHandler;
-				if(sigNumber == SIGCHLD)
-					oldHandler = &oldSigChld;
-				else if(sigNumber == SIGINT)
-					oldHandler = &oldSigIntr;
-				if(oldHandler && oldHandler.sa_handler)
-					oldHandler
-				+/
-			}
-
-			sigaction_t n;
-			n.sa_handler = &interruptHandler;
-			n.sa_mask = cast(sigset_t) 0;
-			n.sa_flags = 0;
-			sigaction(SIGINT, &n, &oldSigIntr);
-			sigaction(SIGCHLD, &n, &oldSigChld);
-
-			n.sa_handler = SIG_IGN;
-			sigaction(SIGPIPE, &n, &oldSigPipe);
-		}
-
-		public static void restoreSignalHandlers() {
-			sigaction(SIGINT, &oldSigIntr, null);
-			sigaction(SIGCHLD, &oldSigChld, null);
-			sigaction(SIGPIPE, &oldSigPipe, null);
-		}
-
-		private static void signalReader() {
-			import core.sys.posix.unistd;
-			ulong number;
-			read(signalPipeFd, &number, number.sizeof);
-
-			signalChecker();
-		}
-		// signal stuff done }
-
-		// the any thread poll is just registered in the this thread poll w/ exclusive. nobody actaully epoll_waits
-		// on the global one directly.
-
-		RunOnceResult runOnce(Duration timeout = Duration.max) {
-			scope(exit) eventLoopRound++;
-
-			runLoopIterationDelegates(false);
-
-			epoll_event[16] events;
-			auto ret = epoll_wait(epollfd, events.ptr, cast(int) events.length, getTimeout ? getTimeout() : -1); // FIXME: timeout argument
-			if(ret == -1) {
-				import core.stdc.errno;
-				if(errno == EINTR) {
-					return RunOnceResult(RunOnceResult.Possibilities.Interrupted);
-				}
-				throw new ErrnoApiException("epoll_wait", errno);
-			} else if(ret == 0) {
-				// timeout
-			} else {
-				// loop events and call associated callbacks
-				foreach(event; events[0 .. ret]) {
-					auto flags = event.events;
-					auto cbObject = cast(CallbackHelper) event.data.ptr;
-
-					// FIXME: or if it is an error...
-					// EPOLLERR - write end of pipe when read end closed or other error. and EPOLLHUP - terminal hangup or read end when write end close (but it will give 0 reading after that soon anyway)
-
-					cbObject.call();
-				}
-			}
-
-			runLoopIterationDelegates(true);
-
-			return RunOnceResult(RunOnceResult.Possibilities.CarryOn);
-		}
-
-		// building blocks for low-level integration with the loop
-
-		UnregisterToken addCallbackOnFdReadable(int fd, CallbackHelper cb) {
-			epoll_event event;
-			event.data.ptr = cast(void*) cb;
-			event.events = EPOLLIN | EPOLLEXCLUSIVE;
-			if(epoll_ctl(epollfd, EPOLL_CTL_ADD, fd, &event) == -1)
-				throw new ErrnoApiException("epoll_ctl", errno);
-
-			return UnregisterToken(this, fd, cb);
-		}
-
-		/++
-			Adds a one-off callback that you can optionally rearm when it happens.
-		+/
-		RearmToken addCallbackOnFdReadableOneShot(int fd, CallbackHelper cb) {
-			epoll_event event;
-			event.data.ptr = cast(void*) cb;
-			event.events = EPOLLIN | EPOLLONESHOT;
-			if(epoll_ctl(epollfd, EPOLL_CTL_ADD, fd, &event) == -1)
-				throw new ErrnoApiException("epoll_ctl", errno);
-
-			return RearmToken(true, this, fd, cb, EPOLLIN | EPOLLONESHOT);
-		}
-
-		/++
-			Adds a one-off callback that you can optionally rearm when it happens.
-		+/
-		RearmToken addCallbackOnFdWritableOneShot(int fd, CallbackHelper cb) {
-			epoll_event event;
-			event.data.ptr = cast(void*) cb;
-			event.events = EPOLLOUT | EPOLLONESHOT;
-			if(epoll_ctl(epollfd, EPOLL_CTL_ADD, fd, &event) == -1)
-				throw new ErrnoApiException("epoll_ctl", errno);
-
-			return RearmToken(false, this, fd, cb, EPOLLOUT | EPOLLONESHOT);
-		}
-
-		private void unregisterFd(int fd) {
-			epoll_event event;
-			if(epoll_ctl(epollfd, EPOLL_CTL_DEL, fd, &event) == -1)
-				throw new ErrnoApiException("epoll_ctl", errno);
-		}
-
-		private void rearmFd(RearmToken token) {
-			epoll_event event;
-			event.data.ptr = cast(void*) token.cb;
-			event.events = token.flags;
-			if(epoll_ctl(epollfd, EPOLL_CTL_MOD, token.fd, &event) == -1)
-				throw new ErrnoApiException("epoll_ctl", errno);
-		}
-
-		// Disk files will have to be sent as messages to a worker to do the read and report back a completion packet.
 	}
 
-	version(Arsd_core_kqueue) {
-		// FIXME
+
+	debug void printEventLoopDebugReport() {
+		// want to show everything that can be keeping the event loop alive:
+		writeln("EVENT LOOP ", cast(void*) Thread.getThis," WAITING REPORT:");
+
+		if(this.eventLoopType == EventLoopType.Ui) {
+			auto st = this.taskRoot;
+			while(st) {
+				writeln("  SchedulableTask: ", st.debugInfo);
+				st = st.next;
+			}
+		}
+
+		foreach(umt; userModeTimerQueue.buffer[0 .. userModeTimerQueue.pos]) {
+			writeln("    UserModeTimer: ", umt.debugInfo);
+		}
+
+		foreach(handle, item; this.registeredItems)
+			writeln("   RegisteredItem: ", item);
+
+		foreach(k, v; this.anchors)
+			writeln("           Anchor: ", v);
+
+		import core.memory;
+		writeln(GC.stats);
+
+		if(this.eventLoopType == EventLoopType.Ui)
+		foreach(tr; CoreWorkerThread.taskRunners)
+			tr.eventLoop.onNextTick(&tr.eventLoop.printEventLoopDebugReport);
 	}
 
-	// cross platform adapters
-	void setTimeout() {}
-	void addFileOrDirectoryChangeListener(FilePath name, uint flags, bool recursive = false) {}
 }
 
-// deduplication???????//
-bool postMessage(ThreadToRunIn destination, void delegate() code) {
-	return false;
+unittest {
+	auto el = new CoreEventLoopImplementation(EventLoopType.Ui);
+	bool wasRun;
+	foreach(iterations; 0 .. 3) {
+		el.onNextTick(() { wasRun = true; });
+		assert(wasRun == false);
+		el.runOnce();
+		assert(wasRun);
+		wasRun = false;
+	}
+	el.teardown();
 }
-bool postMessage(ThreadToRunIn destination, Object message) {
-	return false;
+
+unittest {
+	auto el = new CoreEventLoopImplementation(EventLoopType.TaskRunner);
+	bool wasRun;
+	el.onNextTick(() { wasRun = true; });
+	el.runOnce();
+	assert(wasRun);
+	el.teardown();
 }
+
+void runInWorkerThreadAsync(R)(R delegate() shared dg, void delegate(R) oncomplete, void delegate(Throwable) onerror = null, void delegate() onfinally = null) {
+	R result;
+
+	runInWorkerThreadAsync_impl(
+		delegate void() {
+			cast() result = dg();
+		}, delegate void() {
+			oncomplete(result);
+		},
+		onerror,
+		onfinally
+	);
+}
+void runInWorkerThreadAsync(void delegate() shared dg, void delegate() oncomplete, void delegate(Throwable) onerror = null, void delegate() onfinally = null) @system {
+	runInWorkerThreadAsync_impl(cast(void delegate()) dg, oncomplete, onerror, onfinally);
+}
+
+void runInWorkerThreadAsync_impl(void delegate() dg, void delegate() oncomplete, void delegate(Throwable) onerror = null, void delegate() onfinally = null) @system {
+	auto replyTo = getThisThreadEventLoopImplementation();
+
+	CoreWorkerThread.ensureSetup();
+
+	void operator() {
+		try {
+			dg();
+			replyTo.thisThreadQueue.enqueue(UserModeCallback(oncomplete));
+		} catch(Throwable t) {
+			if(onerror)
+				replyTo.thisThreadQueue.enqueue(UserModeCallback(() { onerror(t); }));
+			else
+				logSwallowedException(t);
+		} finally {
+			if(onfinally)
+				replyTo.thisThreadQueue.enqueue(UserModeCallback(() { onfinally(); }));
+		}
+	}
+
+	replyTo.runInTaskRunnerQueue.enqueue(UserModeCallback(&operator));
+}
+
+private void startHelper() {
+	// FIXME: create a new helper thread if we aren't at or above the max number of helpers
+	// a helper's loop should NOT listen for new tasks unless it is all done for real. if it runs other internal event loops they shouldn't use this. maybe it can unsubscribe? or use a different iocp i guess
+	// and it has a timeout, configured globally, for how long it sleeps before terminating as idle and unnecessary
+	//
+	// they should perhaps run as daemon threads so druntime doesn't try to wait on them as they may not be responsive to cancellation requests.
+
+	// if the max is zero, we should throw as the user asked the impossible
+	// if not, even if we at the max, the task will just have to wait for one of the existing helpers to become available.
+	assert(0);
+}
+
+void runInHelperThreadAsync_impl(Duration startupTimeout, void delegate() dg, void delegate() oncomplete, void delegate(Throwable) onerror = null, void delegate() onfinally = null) @system {
+	auto replyTo = getThisThreadEventLoopImplementation();
+
+	CoreWorkerThread.ensureSetup();
+
+	bool started;
+
+	void operator() {
+		started = true;
+		try {
+			dg();
+			replyTo.thisThreadQueue.enqueue(UserModeCallback(oncomplete));
+		} catch(Throwable t) {
+			if(onerror)
+				replyTo.thisThreadQueue.enqueue(UserModeCallback(() { onerror(t); }));
+			else
+				logSwallowedException(t);
+		} finally {
+			if(onfinally)
+				replyTo.thisThreadQueue.enqueue(UserModeCallback(() { onfinally(); }));
+		}
+	}
+
+	replyTo.runInHelperThreadQueue.enqueue(UserModeCallback(&operator));
+
+	if(CoreWorkerThread.helperRunners.length == 0) {
+		startHelper();
+	}
+
+	if(startupTimeout < 1.msecs)
+		startupTimeout = 1.msecs;
+
+	auto timer = new UserModeTimer(startupTimeout, () {
+		if(!started) {
+			startHelper();
+		}
+	}, false);
+}
+
+
 
 /+
 void main() {
@@ -9145,7 +11059,7 @@ void main() {
 
 
 
-	auto ev = cast(CoreEventLoopImplementation) getThisThreadEventLoop();
+	auto ev = getThisThreadEventLoopImplementation();
 	foreach(i; 0 .. 100)
 		ev.thisThreadQueue.enqueue(new CallbackHelper(&tester));
 	foreach(i; 0 .. 100 / 16 + 1)
@@ -9167,7 +11081,7 @@ void main() {
 	After enqueuing something, you should probably set an event to notify the other threads. This is left
 	as an exercise to you (or another wrapper).
 +/
-struct SynchronizedCircularBuffer(T, size_t maxSize = 128) {
+struct SynchronizedCircularBuffer(T, size_t maxSize = 256) {
 	private T[maxSize] ring;
 	private int front;
 	private int back;
@@ -9215,11 +11129,13 @@ struct SynchronizedCircularBuffer(T, size_t maxSize = 128) {
 		has been read and wait for that, or maybe try on a timer), or just fail and throw an exception
 		or to abandon the message.
 	+/
-	bool enqueue(T what) {
+	bool enqueue(T what, scope void delegate() runInsideLockIfSuccessful = null) {
 		synchronized(this.synchronizedOn) {
 			if(isFullUnsynchronized())
 				return false;
 			ring[(back++) % ring.length] = what;
+			if(runInsideLockIfSuccessful)
+				runInsideLockIfSuccessful();
 			return true;
 		}
 	}
@@ -9235,14 +11151,14 @@ struct SynchronizedCircularBuffer(T, size_t maxSize = 128) {
 
 		If you are using an event, you should use [dequeueSeveral] instead to drain it.
 	+/
-	T dequeue() {
+	T dequeueExactlyOne() {
 		synchronized(this.synchronizedOn) {
 			return dequeueUnsynchronized();
 		}
 	}
 
 	/++
-		Note that if you use a semaphore to signal waiting threads, you should probably not call this.
+		Note that if you use a semaphore to signal waiting threads, you should probably not call this and use [dequeueExactlyOne] instead.
 
 		If you use a set/reset event, there's a potential race condition between the dequeue and event
 		reset. This is why the `runInsideLockIfEmpty` delegate is there - when it is empty, before it
@@ -9264,38 +11180,38 @@ struct SynchronizedCircularBuffer(T, size_t maxSize = 128) {
 
 unittest {
 	SynchronizableObject object = new SynchronizableObject();
-	auto queue = SynchronizedCircularBuffer!CallbackHelper(object);
+	auto queue = SynchronizedCircularBuffer!(size_t)(object);
 	assert(queue.isEmpty);
 	foreach(i; 0 .. queue.ring.length - 1)
-		queue.enqueue(cast(CallbackHelper) cast(void*) i);
+		queue.enqueue(i);
 	assert(queue.isFull);
 
 	foreach(i; 0 .. queue.ring.length - 1)
-		assert(queue.dequeue() is (cast(CallbackHelper) cast(void*) i));
+		assert(queue.dequeueExactlyOne() is i);
 	assert(queue.isEmpty);
 
 	foreach(i; 0 .. queue.ring.length - 1)
-		queue.enqueue(cast(CallbackHelper) cast(void*) i);
+		queue.enqueue(i);
 	assert(queue.isFull);
 
-	CallbackHelper[] buffer = new CallbackHelper[](300);
+	size_t[] buffer = new size_t[](300);
 	auto got = queue.dequeueSeveral(buffer);
 	assert(got.length == queue.ring.length - 1);
 	assert(queue.isEmpty);
 	foreach(i, item; got)
-		assert(item is (cast(CallbackHelper) cast(void*) i));
+		assert(item is i);
 
 	foreach(i; 0 .. 8)
-		queue.enqueue(cast(CallbackHelper) cast(void*) i);
-	buffer = new CallbackHelper[](4);
+		queue.enqueue(i);
+	buffer = new size_t[](4);
 	got = queue.dequeueSeveral(buffer);
 	assert(got.length == 4);
 	foreach(i, item; got)
-		assert(item is (cast(CallbackHelper) cast(void*) i));
+		assert(item is i);
 	got = queue.dequeueSeveral(buffer);
 	assert(got.length == 4);
 	foreach(i, item; got)
-		assert(item is (cast(CallbackHelper) cast(void*) (i+4)));
+		assert(item is (i+4));
 	got = queue.dequeueSeveral(buffer);
 	assert(got.length == 0);
 	assert(queue.isEmpty);
@@ -9671,7 +11587,7 @@ private char[] asciiToUpper(scope const(char)[] s) pure {
 
 	Please note that this does not currently and I have no plans as of this writing to add support for any kind of direct file descriptor passing. It always pipes them back to the parent for processing. If you don't want this, call the lower level functions yourself; the reason this class is here is to aid integration in the arsd.core event loop. Of course, I might change my mind on this.
 +/
-class ExternalProcess /*: AsyncOperationRequest*/ {
+class ExternalProcess : Future!CompletedProcessInfo {
 
 	private static version(Posix) {
 		__gshared ExternalProcess[pid_t] activeChildren;
@@ -9782,7 +11698,17 @@ class ExternalProcess /*: AsyncOperationRequest*/ {
 	}
 
 	version(Posix)
-	package {
+	void kill(int signum) {
+		ErrnoEnforce!(core.sys.posix.signal.kill)(pid, signum);
+	}
+
+	version(Windows)
+	void terminate(uint exitCode) {
+		Win32Enforce!TerminateProcess(handle, exitCode);
+	}
+
+	version(Posix)
+	public /*package*/ {
 		// if you use the override thing, it is YOUR responsibility to close them!
 		int overrideStdin = -2;
 		int overrideStdout = -2;
@@ -9826,7 +11752,7 @@ class ExternalProcess /*: AsyncOperationRequest*/ {
 	}
 
 	version(Windows)
-	package {
+	public /*package*/ {
 		// if you use the override thing, it is YOUR responsibility to close them!
 		HANDLE overrideStdin = INVALID_HANDLE_VALUE;
 		HANDLE overrideStdout = INVALID_HANDLE_VALUE;
@@ -10023,6 +11949,8 @@ class ExternalProcess /*: AsyncOperationRequest*/ {
 				// the error reporting pipe will be closed upon exec since we set cloexec before fork
 				// and everything else should have cloexec set too hopefully.
 
+				signal(SIGPIPE, SIG_DFL); // reset the signal we ignored earlier
+
 				if(beforeExec)
 					beforeExec();
 
@@ -10216,7 +12144,7 @@ class ExternalProcess /*: AsyncOperationRequest*/ {
 	}
 
 	version(Windows) {
-		private HANDLE handle;
+		public /*private*/ HANDLE handle;
 		private FilePath program;
 		private string commandLine;
 		private ICoreEventLoop.UnregisterToken procRegistration;
@@ -10235,7 +12163,7 @@ class ExternalProcess /*: AsyncOperationRequest*/ {
 		import core.sys.posix.unistd;
 		import core.sys.posix.fcntl;
 
-		package pid_t pid = -1;
+		public /*package*/ pid_t pid = -1;
 
 		public void delegate() beforeExec;
 
@@ -10246,6 +12174,8 @@ class ExternalProcess /*: AsyncOperationRequest*/ {
 	private final void markComplete(int status) {
 		completed = true;
 		_status = status;
+
+		this.fulfillWith(completedProcessInfo);
 
 		if(oncomplete)
 			oncomplete(this);
@@ -10271,6 +12201,10 @@ class ExternalProcess /*: AsyncOperationRequest*/ {
 	private AsyncFile _stdout;
 	private AsyncFile _stderr;
 
+	private CompletedProcessInfo completedProcessInfo() {
+		return CompletedProcessInfo(this.status);
+	}
+
 	/++
 
 	+/
@@ -10288,8 +12222,9 @@ class ExternalProcess /*: AsyncOperationRequest*/ {
 
 	/++
 	+/
-	void waitForCompletion() {
+	override CompletedProcessInfo waitForCompletionSynchronously() {
 		getThisThreadEventLoop().run(&this.isComplete);
+		return completedProcessInfo;
 	}
 
 	/++
@@ -10298,7 +12233,10 @@ class ExternalProcess /*: AsyncOperationRequest*/ {
 	+/
 	void waitForChange() {
 		bool stoppedAtFirst = isStopped;
-		getThisThreadEventLoop().run(() { return this.isComplete || (stoppedAtFirst != this.isStopped); });
+		auto el = getThisThreadEventLoop();
+		el.addAnchor(this);
+		el.run(() { return this.isComplete || (stoppedAtFirst != this.isStopped); });
+		el.removeAnchor(this);
 	}
 
 	/++
@@ -10337,6 +12275,14 @@ class ExternalProcess /*: AsyncOperationRequest*/ {
 	void delegate(ExternalProcess) oncomplete;
 
 	// pty?
+}
+
+/// ditto
+struct CompletedProcessInfo {
+	int status;
+
+	// Duration cpuTime;
+	// int maxRss;
 }
 
 // FIXME: comment this out
@@ -10760,8 +12706,10 @@ shared(LoggerOf!GenericEmbeddableInterpolatedSequence) logger() {
 
 	History:
 		Added April 17, 2025
+
+		Change to take `Throwable` instead of `Exception` on September 30, 2026.
 +/
-void logSwallowedException(Exception e) {
+void logSwallowedException(Throwable e) {
 	logger.error(InterpolationHeader(), e.toString(), InterpolationFooter());
 }
 
@@ -11104,6 +13052,16 @@ void writeStderr(T...)(T t) {
 struct ValueWithFormattingArgs(T : double) {
 	double value;
 	FloatToStringArgs args;
+
+	ValueWithFormattingArgs opBinary(string op)(double value) {
+		return ValueWithFormattingArgs(mixin("this.value", op, "value"), args);
+	}
+	ValueWithFormattingArgs opOpAssign(string op)(double value) {
+		return this = this.opBinary!op(value);
+	}
+	ValueWithFormattingArgs opUnary(string op)() {
+		return ValueWithFormattingArgs(mixin(op, "this.value"), args);
+	}
 }
 
 struct ValueWithFormattingArgs(T : long) {
@@ -11116,12 +13074,15 @@ ValueWithFormattingArgs!double formatArgs(double value, FloatToStringArgs args) 
 }
 ValueWithFormattingArgs!double formatArgs(double value, int precision) {
 	return ValueWithFormattingArgs!double(value, FloatToStringArgs().withPrecision(precision));
-
 }
 
 unittest {
 	assert(toStringInternal(5.4364.formatArgs(FloatToStringArgs().withPrecision(2))) == "5.44");
 	assert(toStringInternal(5.4364.formatArgs(precision: 2)) == "5.44");
+
+	auto v = 5.4364.formatArgs(precision: 2);
+	v *= 2;
+	assert(toStringInternal(v) == "10.87");
 }
 
 /++
@@ -11196,7 +13157,14 @@ private void writeIndividualArg(T)(ref char[] buffer, ref int pos, bool quoteStr
 	} else static if(is(typeof(arg) : double)) {
 		appendToBuffer(buffer, pos, arg);
 	} else static if(is(typeof(arg.toString()) : const char[])) {
-		appendToBuffer(buffer, pos, arg.toString());
+		static if(is(typeof(null) : typeof(arg))) {
+			if(arg is null)
+				appendToBuffer(buffer, pos, "null");
+			else
+				appendToBuffer(buffer, pos, arg.toString());
+		} else {
+			appendToBuffer(buffer, pos, arg.toString());
+		}
 	} else static if(is(typeof(arg) A == struct)) {
 		appendToBuffer(buffer, pos, A.stringof);
 		appendToBuffer(buffer, pos, "(");
@@ -11281,7 +13249,7 @@ debug void dump(T...)(T t, string file = __FILE__, size_t line = __LINE__) {
 		separator = "; ";
 
 	char[256] bufferBacking;
-	writeGuts(bufferBacking[], file ~ ":" ~ toStringInternal(line) ~ ": ", "\n", separator, true, true, &actuallyWriteToStdout, t);
+	writeGuts(bufferBacking[], file ~ "(" ~ toStringInternal(line) ~ "): ", "\n", separator, true, true, &actuallyWriteToStdout, t);
 }
 
 private string makeString(scope char[] buffer) @safe {
@@ -11304,8 +13272,6 @@ private string actuallyWriteToStdHandle(int whichOne, scope char[] buffer) @trus
 		(whichOne == 1 ? stdout : stderr).writeln(buffer);
 	}
 	else version(Windows) {
-		import core.sys.windows.wincon;
-
 		auto h = whichOne == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE;
 
 		auto hStdOut = GetStdHandle(h);
@@ -11784,6 +13750,22 @@ package(arsd) version(Windows) extern(Windows) {
 
 	int WSARecv(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, LPOVERLAPPED, LPOVERLAPPED_COMPLETION_ROUTINE);
 	int WSARecvFrom(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, sockaddr*, LPINT, LPOVERLAPPED, LPOVERLAPPED_COMPLETION_ROUTINE);
+
+	struct OVERLAPPED_ENTRY {
+		ULONG_PTR    lpCompletionKey;
+		LPOVERLAPPED lpOverlapped;
+		ULONG_PTR    Internal;
+		DWORD        dwNumberOfBytesTransferred;
+	}
+
+	BOOL GetQueuedCompletionStatusEx(
+	  HANDLE             CompletionPort,
+	  OVERLAPPED_ENTRY*  lpCompletionPortEntries,
+	  ULONG              ulCount,
+	  PULONG             ulNumEntriesRemoved,
+	  DWORD              dwMilliseconds,
+	  BOOL               fAlertable
+	);
 }
 
 package(arsd) version(UseCocoa) {
@@ -11951,8 +13933,8 @@ If you are not sure if Cocoa thinks your application is multithreaded or not, yo
 		}
 
 		enum NSEventType {
-			idk
-
+			idk,
+			applicationDefined = 15,
 		}
 
 		enum NSEventModifierFlags : NSUInteger {
@@ -11996,6 +13978,8 @@ If you are not sure if Cocoa thinks your application is multithreaded or not, yo
 			CGFloat scrollingDeltaY() @selector("scrollingDeltaY");
 
 			// @property(getter=isDirectionInvertedFromDevice, readonly) BOOL directionInvertedFromDevice;
+
+			static NSEvent otherEventWithType(NSEventType type, NSPoint location, NSEventModifierFlags modifierFlags, NSTimeInterval timestamp, NSInteger windowNumber, NSGraphicsContext unusedPassNil, short subtype, NSInteger data1, NSInteger data2) @selector("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:");
 		}
 
 		extern /* final */ class NSTimer : NSObject { // the docs say don't subclass this, but making it final breaks the bridge
@@ -12077,6 +14061,8 @@ If you are not sure if Cocoa thinks your application is multithreaded or not, yo
 				NSRunLoopMode inMode,
 				bool dequeue
 			) @selector("nextEventMatchingMask:untilDate:inMode:dequeue:");
+
+			void postEvent(NSEvent event, bool atStart) @selector("postEvent:atStart:");
 		}
 
 		enum NSEventMask : ulong {
@@ -12100,6 +14086,9 @@ If you are not sure if Cocoa thinks your application is multithreaded or not, yo
 			static @property NSDate distantPast() @selector("distantPast");
 			static @property NSDate now() @selector("now");
 
+			override static NSDate alloc() @selector("alloc");
+			override NSDate init() @selector("init");
+			NSDate initWithTimeIntervalSinceNow(NSTimeInterval secs) @selector("initWithTimeIntervalSinceNow:");
 		}
 
 		version(OSX)
@@ -12363,6 +14352,7 @@ If you are not sure if Cocoa thinks your application is multithreaded or not, yo
 		alias NSSize CGSize;
 		alias NSRect CGRect;
 
+		extern(D) // had to mark this to avoid a "Context argument required but none given" error on arm mac. i wonder if that fixed in upstream or only opend bug
 		pragma(inline, true) NSPoint NSMakePoint(CGFloat x, CGFloat y) {
 			NSPoint p;
 			p.x = x;
@@ -12370,6 +14360,7 @@ If you are not sure if Cocoa thinks your application is multithreaded or not, yo
 			return p;
 		}
 
+		extern(D)
 		pragma(inline, true) NSSize NSMakeSize(CGFloat w, CGFloat h) {
 			NSSize s;
 			s.width = w;
@@ -12377,6 +14368,7 @@ If you are not sure if Cocoa thinks your application is multithreaded or not, yo
 			return s;
 		}
 
+		extern(D)
 		pragma(inline, true) NSRect NSMakeRect(CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 			NSRect r;
 			r.origin.x = x;
@@ -12506,6 +14498,8 @@ If you are not sure if Cocoa thinks your application is multithreaded or not, yo
 		void dispatch_source_set_event_handler(dispatch_source_t source, dispatch_block_t handler);
 		void dispatch_source_set_cancel_handler(dispatch_source_t source, dispatch_block_t handler);
 		void dispatch_source_cancel(dispatch_source_t source);
+
+		void dispatch_activate(dispatch_object_t object);
 
 		// DISPATCH_DECL_SUBCLASS(dispatch_queue_main, dispatch_queue_serial);
 		// dispatch_queue_t dispatch_get_main_queue();

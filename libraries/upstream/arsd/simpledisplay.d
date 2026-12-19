@@ -1482,19 +1482,7 @@ void featureNotImplemented()() {
 		static assert(0);
 }
 
-// these are so the static asserts don't trigger unless you want to
-// add support to it for an OS
-version(Windows)
-	version = with_timer;
-version(linux)
-	version = with_timer;
-version(OSXCocoa)
-	version = with_timer;
-
-version(with_timer)
-	enum bool SimpledisplayTimerAvailable = true;
-else
-	enum bool SimpledisplayTimerAvailable = false;
+enum bool SimpledisplayTimerAvailable = true;
 
 /// If you have to get down and dirty with implementation details, this helps figure out if Windows is available you can `static if(UsingSimpledisplayWindows) ...` more reliably than `version()` because `version` is module-local.
 version(Windows)
@@ -1860,6 +1848,9 @@ TrueColorImage trueColorImageFromNativeHandle(PaintingHandle handle, int width =
 
 		auto image = XGetImage(display, handle, x, y, width, height, (cast(c_ulong) ~0) /*AllPlanes*/, ImageFormat.ZPixmap);
 
+		if(image is null)
+			throw new Exception("XGetImage failed");
+
 		// https://github.com/adamdruppe/arsd/issues/98
 
 		auto i = new Image(image);
@@ -1868,6 +1859,8 @@ TrueColorImage trueColorImageFromNativeHandle(PaintingHandle handle, int width =
 		XDestroyImage(image);
 	} else version(Windows) {
 		auto hdc = GetDC(handle);
+		if(hdc is null)
+			throw new WindowsApiException("GetDC", GetLastError());
 		scope(exit) ReleaseDC(handle, hdc);
 
 		if(width == 0 || height == 0) {
@@ -1882,8 +1875,11 @@ TrueColorImage trueColorImageFromNativeHandle(PaintingHandle handle, int width =
 
 		auto i = new Image(width, height);
 		HDC hdcMem = CreateCompatibleDC(hdc);
+		if(hdcMem is null)
+			throw new WindowsApiException("CreateCompatibleDC", GetLastError());
 		HBITMAP hbmOld = SelectObject(hdcMem, i.handle);
-		BitBlt(hdcMem, x, y, width, height, hdc, 0, 0, SRCCOPY);
+		if(!BitBlt(hdcMem, 0, 0, width, height, hdc, x, y, SRCCOPY))
+			throw new WindowsApiException("BitBlt", GetLastError());
 		SelectObject(hdcMem, hbmOld);
 		DeleteDC(hdcMem);
 
@@ -2272,7 +2268,33 @@ class SimpleWindow : CapableOfHandlingNativeEvent, CapableOfBeingDrawnUpon {
 	private DropHandler dropHandler;
 
 	SimpleWindow _parent;
-	bool beingOpenKeepsAppOpen = true;
+
+	private bool beingOpenKeepsAppOpen_;
+	bool beingOpenKeepsAppOpen() const {
+		return beingOpenKeepsAppOpen_;
+	}
+	bool beingOpenKeepsAppOpen(bool yes) {
+		if(yes == beingOpenKeepsAppOpen_)
+			return yes;
+		beingOpenKeepsAppOpen_ = yes;
+		if(yes) {
+			getThisThreadEventLoop(EventLoopType.Ui).addAnchor(this);
+		} else {
+			getThisThreadEventLoop(EventLoopType.Ui).removeAnchor(this);
+		}
+		return yes;
+	}
+
+	// hopefully obsolete
+	static bool anyImportantWindowsStillOpen() {
+		bool anyImportant = false;
+		foreach(SimpleWindow w; SimpleWindow.nativeMapping)
+			if(w.beingOpenKeepsAppOpen)
+				return true;
+		return false;
+	}
+
+
 	/++
 		This creates a window with the given options. The window will be visible and able to receive input as soon as you start your event loop. You may draw on it immediately after creating the window, without needing to wait for the event loop to start if you want.
 
@@ -2312,6 +2334,8 @@ class SimpleWindow : CapableOfHandlingNativeEvent, CapableOfBeingDrawnUpon {
 
 		if(windowType == WindowTypes.dropdownMenu || windowType == WindowTypes.popupMenu || windowType == WindowTypes.nestedChild || (customizationFlags & WindowFlags.transient))
 			beingOpenKeepsAppOpen = false;
+		else
+			beingOpenKeepsAppOpen = true;
 	}
 
 	/// ditto
@@ -3071,29 +3095,16 @@ class SimpleWindow : CapableOfHandlingNativeEvent, CapableOfBeingDrawnUpon {
 	{
 		setEventHandlers(eventHandlers);
 
-		version(with_eventloop) {
-			// delegates event loop to my other module
-			version(X11)
-				XFlush(display);
+		EventLoop el = EventLoop(pulseTimeout, handlePulse);
 
-			import arsd.eventloop;
-			auto handle = setInterval(handlePulse, cast(int) pulseTimeout);
-			scope(exit) clearInterval(handle);
-
-			loop();
+		if((blockingMode & BlockingMode.onlyIfNotNested) && el.impl.refcount > 1)
 			return 0;
-		} else {
-			EventLoop el = EventLoop(pulseTimeout, handlePulse);
 
-			if((blockingMode & BlockingMode.onlyIfNotNested) && el.impl.refcount > 1)
-				return 0;
-
-			return el.run(
-				((blockingMode & 0x0f) == BlockingMode.untilApplicationQuits) ?
-					null :
-					&this.notClosed
-			);
-		}
+		return el.run(
+			((blockingMode & 0x0f) == BlockingMode.untilApplicationQuits) ?
+				null :
+				&this.notClosed
+		);
 	}
 
 	/++
@@ -3433,7 +3444,7 @@ class SimpleWindow : CapableOfHandlingNativeEvent, CapableOfBeingDrawnUpon {
 				buffer.ptr,
 				cast(int) buffer.length);
 		} else version(OSXCocoa) {
-			throw new NotYetImplementedException();
+			//throw new NotYetImplementedException();
 		} else version(Emscripten) {
 			throw new NotYetImplementedException();
 		} else static assert(0);
@@ -3874,32 +3885,17 @@ public:
 private:
 	private import core.time : MonoTime;
 
-	version(Posix) {
-		__gshared int customEventFDRead = -1;
-		__gshared int customEventFDWrite = -1;
-		__gshared int customSignalFD = -1;
-	} else version(Windows) {
-		__gshared HANDLE customEventH = null;
-	}
-
 	// wake up event processor
 	static bool eventWakeUp () {
-		version(X11) {
-			import core.sys.posix.unistd : write;
-			ulong n = 1;
-			if (customEventFDWrite >= 0) write(customEventFDWrite, &n, n.sizeof);
-			return true;
-		} else version(Windows) {
-			if (customEventH !is null) SetEvent(customEventH);
-			return true;
-		} else version(OSXCocoa) {
+		arsd.core.wakeUiThread();
+		return true;
+		/+
+		version(OSXCocoa) {
 			if(globalAppDelegate)
 				globalAppDelegate.performSelectorOnMainThread(sel_registerName("sdpyCustomEventWakeup:"), null, false);
 			return true;
-		} else {
-			// not implemented for other OSes
-			return false;
 		}
+		+/
 	}
 
 	static struct QueuedEvent {
@@ -3938,7 +3934,7 @@ private:
 
 	// process queued events and call custom event handlers
 	// this will not process events posted from called handlers (such events are postponed for the next iteration)
-	void processCustomEvents () @system {
+	bool processCustomEvents () @system {
 		bool hasSomethingToDo = false;
 		uint ecount;
 		bool ocep;
@@ -3975,7 +3971,7 @@ private:
 					}
 				}
 				inCustomEventProcessor = ocep;
-				return;
+				return false;
 			}
 		}
 		// process marked events
@@ -4031,21 +4027,25 @@ private:
 			}
 			inCustomEventProcessor = ocep;
 		}
+
+		return true;
 	}
 
 	// for all windows in nativeMapping
-	package static void processAllCustomEvents () @system {
+	package static bool processAllCustomEvents () @system {
+		bool didAnything;
 
-		cleanupQueue.process();
+		// the cleanupQueue.process call used to be here, but now arsd.core does that as part of its ui loop run
 
-		justCommunication.processCustomEvents();
+		didAnything = justCommunication.processCustomEvents() || didAnything;
 
 		foreach (SimpleWindow sw; SimpleWindow.nativeMapping.byValue) {
 			if (sw is null || sw.closed) continue;
-			sw.processCustomEvents();
+			didAnything = sw.processCustomEvents() || didAnything;
 		}
 
-		runPendingRunInGuiThreadDelegates();
+		didAnything = runPendingRunInGuiThreadDelegates() || didAnything;
+		return didAnything;
 	}
 
 	// 0: infinite (i.e. no scheduled events in queue)
@@ -4070,7 +4070,8 @@ private:
 	}
 
 	// for all windows in nativeMapping
-	static uint eventAllQueueTimeoutMSecs () {
+	// returns 0 if there is no timeout configured; the event loop can infinite wait.
+	static int eventAllQueueTimeoutMSecs () {
 		uint res = uint.max;
 		foreach (SimpleWindow sw; SimpleWindow.nativeMapping.byValue) {
 			if (sw is null || sw.closed) continue;
@@ -4589,11 +4590,8 @@ struct EventLoop {
 	}
 
 	static void quitApplication() {
-		static if(use_arsd_core) {
-			import arsd.core;
-			ICoreEventLoop.exitApplication();
-		}
-		EventLoop.get().exit();
+		import arsd.core;
+		ICoreEventLoop.exitApplication();
 	}
 
 	private __gshared static SynchronizableObject monitor = new SynchronizableObject(); // deliberate CTFE usage here fyi
@@ -4624,6 +4622,7 @@ struct EventLoop {
 			impl.dispose();
 			if(thisIsGuiThread)
 				guiThreadFinalize();
+			quitApplication(); // tell worker threads to exit too
 		}
 
 	}
@@ -4642,72 +4641,19 @@ struct EventLoop {
 	}
 
 	/// Exits the event loop, but allows you to reenter it again later (in contrast with quitApplication, which tries to terminate the program)
+	/// FIXME: this now tries to quit too.......
 	void exit() {
 		assert(impl !is null);
 		impl.notExited = false;
 
-		static if(use_arsd_core) {
-			import arsd.core;
-			ICoreEventLoop.exitApplication();
-		}
-	}
-
-	version(linux)
-	ref void delegate(int) signalHandler() {
-		assert(impl !is null);
-		return impl.signalHandler;
+		import arsd.core;
+		ICoreEventLoop.exitApplication();
 	}
 
 	__gshared static EventLoopImpl* impl;
 }
 
-version(linux)
-	void delegate(int, int) globalHupHandler;
-
-version(Posix)
-	void makeNonBlocking(int fd) {
-		import fcntl = core.sys.posix.fcntl;
-		auto flags = fcntl.fcntl(fd, fcntl.F_GETFL, 0);
-		if(flags == -1)
-			throw new Exception("fcntl get");
-		flags |= fcntl.O_NONBLOCK;
-		auto s = fcntl.fcntl(fd, fcntl.F_SETFL, flags);
-		if(s == -1)
-			throw new Exception("fcntl set");
-	}
-
 struct EventLoopImpl {
-	int refcount;
-
-	bool notExited = true;
-
-	version(Emscripten) {
-		void delegate(int) signalHandler;
-		static import unix = core.sys.posix.unistd;
-		static import err = core.stdc.errno;
-	} else
-	version(linux) {
-		static import ep = core.sys.linux.epoll;
-		static import unix = core.sys.posix.unistd;
-		static import err = core.stdc.errno;
-		import core.sys.linux.timerfd;
-
-		void delegate(int) signalHandler;
-	}
-	else
-	version(Posix) {
-		static import unix = core.sys.posix.unistd;
-	}
-
-	version(X11) {
-		int pulseFd = -1;
-		version(Emscripten) {} else
-		version(linux) ep.epoll_event[16] events = void;
-	} else version(Windows) {
-		Timer pulser;
-		HANDLE[] handles;
-	}
-
 
 	/// "Lock" this window handle, to do multithreaded synchronization. You probably won't need
 	/// to call this, as it's not recommended to share window between threads.
@@ -4728,43 +4674,168 @@ struct EventLoopImpl {
 		}
 	}
 
-	version(with_eventloop)
-	void initialize(long pulseTimeout) {}
-	else
-	void initialize(long pulseTimeout) @system {
-		version(Windows) {
-			if(pulseTimeout && handlePulse !is null)
-				pulser = new Timer(cast(int) pulseTimeout, handlePulse);
+	private int refcount;
+	private bool notExited = true;
 
-			if (customEventH is null) {
-				customEventH = CreateEvent(null, FALSE/*autoreset*/, FALSE/*initial state*/, null);
-				if (customEventH !is null) {
-					handles ~= customEventH;
-				} else {
-					// this is something that should not be; better be safe than sorry
-					throw new Exception("can't create eventfd for custom event processing");
-				}
+	private Timer pulser;
+	private static bool loopInitialized = false;
+
+	private bool disposed = true;
+
+	private ICoreEventLoop.UnregisterToken[] unregisters;
+
+	private long pulseTimeout;
+	private void delegate() handlePulse;
+
+	this(long pulseTimeout, void delegate() handlePulse) {
+		this.pulseTimeout = pulseTimeout;
+		this.handlePulse = handlePulse;
+		initialize(pulseTimeout);
+	}
+
+	~this() {
+		dispose();
+	}
+
+	void initialize(long pulseTimeout) @system {
+		if(pulseTimeout && handlePulse !is null)
+			pulser = new Timer(cast(int) pulseTimeout, handlePulse);
+
+		if(!loopInitialized) {
+			import arsd.core;
+			auto el = getThisThreadEventLoop(EventLoopType.Ui);
+
+			version(X11) {
+				unregisters ~= el.addDelegateOnLoopIteration(&doXNextEventReturningDidAnything);
+
+				if(XDisplayConnection.get.fd != -1)
+				unregisters ~= el.addCallbackOnFdReadable(XDisplayConnection.get.fd, () {
+					this.mtLock();
+					scope(exit) this.mtUnlock();
+					bool done = false;
+					while(!done && XPending(display)) {
+						done = doXNextEvent(this.display);
+					}
+				});
+
+				// FIXME hup? we could viably detach from the tty
+			} else
+			version(Windows) {
+				unregisters ~= el.addDelegateOnLoopIteration(function bool() { eventLoopRound++; return false; });
+			} else
+			version (OSXCocoa) {
+				NSApp.run(); // this will exit once things are initialized by the system, then the arsd.core event pump can take over
 			}
 
-			SimpleWindow.processAllCustomEvents(); // process events added before event object creation
+			el.setSdpyTimeout(&SimpleWindow.eventAllQueueTimeoutMSecs);
+			unregisters ~= el.addDelegateOnLoopIteration(&SimpleWindow.processAllCustomEvents);
+
+			loopInitialized = true;
 		}
 
-		version(Emscripten) {
 
-		} else version(linux) {
-			prepareEventLoop();
-			{
-				auto display = XDisplayConnection.get;
-				// adding Xlib file
-				ep.epoll_event ev = void;
-				{ import core.stdc.string : memset; memset(&ev, 0, ev.sizeof); } // this makes valgrind happy
-				ev.events = ep.EPOLLIN;
-				ev.data.fd = display.fd;
-				if(ep.epoll_ctl(epollFd, ep.EPOLL_CTL_ADD, display.fd, &ev) == -1)
-					throw new Exception("add x fd");// ~ to!string(epollFd));
-				displayFd = display.fd;
+		SimpleWindow.processAllCustomEvents(); // process events added before loop creation
+
+		version(Posix) {
+			this.mtLock();
+			scope(exit) this.mtUnlock();
+			version(X11)
+				XPending(display); // no, really
+		}
+
+		disposed = false;
+	}
+
+	void dispose() @system {
+		disposed = true;
+		loopInitialized = false;
+
+		foreach(urt; unregisters)
+			urt.unregister();
+		unregisters = null;
+
+		if(pulser) {
+			pulser.destroy();
+			pulser = null;
+		}
+	}
+
+	version(X11) {
+		bool doXPending(ref bool didAnything) {
+			bool done = false;
+
+			this.mtLock();
+			scope(exit) this.mtUnlock();
+			//{ import core.stdc.stdio; printf("*** queued: %d\n", XEventsQueued(this.display, QueueMode.QueuedAlready)); }
+			while(!done && XPending(display)) {
+				done = doXNextEvent(this.display);
+				didAnything = true;
 			}
 
+			return done;
+		}
+		bool doXNextEventReturningDidAnything() {
+			bool didAnything;
+			doXPending(didAnything);
+			return didAnything;
+		}
+	}
+
+	int run(bool delegate() whileCondition = null) {
+		if(disposed)
+			initialize(this.pulseTimeout);
+
+		try {
+			version(X11) {
+				try {
+					return loopHelper(whileCondition);
+				} catch(XDisconnectException e) {
+					if(e.userRequested) {
+						foreach(item; CapableOfHandlingNativeEvent.nativeHandleMapping)
+							item.discardConnectionState();
+						XCloseDisplay(XDisplayConnection.display);
+					}
+
+					XDisplayConnection.display = null;
+
+					this.dispose();
+
+					throw e;
+				}
+			} else {
+				return loopHelper(whileCondition);
+			}
+		} catch(Throwable t) {
+			if(whileCondition is null)
+				getThisThreadEventLoop.exitApplication(); // if the ui thread is dying with nobody else waiting on it, we want the program to die along with it
+			throw t;
+		}
+	}
+
+
+	int loopHelper(bool delegate() whileCondition) {
+		import arsd.core;
+		auto el = getThisThreadEventLoop(EventLoopType.Ui);
+
+		version(X11) {
+			XFlush(display);
+			insideXEventLoop = true;
+			scope(exit) insideXEventLoop = false;
+		}
+
+		if(whileCondition)
+			el.run(() => !whileCondition());
+		else
+			el.run();
+
+		return 0;
+	}
+			/+
+		// this is all old code that i don't need anymore but might be useful to refer to later
+
+		version(none) {
+			/+
+			import core.sys.linux.timerfd;
 			if(pulseTimeout && handlePulse !is null) {
 				pulseFd = timerfd_create(CLOCK_MONOTONIC, 0);
 				if(pulseFd == -1)
@@ -4779,38 +4850,18 @@ struct EventLoopImpl {
 
 				if(timerfd_settime(pulseFd, 0, &value, null) == -1)
 					throw new Exception("couldn't make pulse timer");
-
-				ep.epoll_event ev = void;
-				{ import core.stdc.string : memset; memset(&ev, 0, ev.sizeof); } // this makes valgrind happy
-				ev.events = ep.EPOLLIN;
-				ev.data.fd = pulseFd;
-				ep.epoll_ctl(epollFd, ep.EPOLL_CTL_ADD, pulseFd, &ev);
 			}
+			+/
 
-			// eventfd for custom events
-			if (customEventFDWrite == -1) {
-				customEventFDWrite = eventfd(0, 0);
-				customEventFDRead = customEventFDWrite;
-				if (customEventFDRead >= 0) {
-					ep.epoll_event ev = void;
-					{ import core.stdc.string : memset; memset(&ev, 0, ev.sizeof); } // this makes valgrind happy
-					ev.events = ep.EPOLLIN;
-					ev.data.fd = customEventFDRead;
-					ep.epoll_ctl(epollFd, ep.EPOLL_CTL_ADD, customEventFDRead, &ev);
-				} else {
-					// this is something that should not be; better be safe than sorry
-					throw new Exception("can't create eventfd for custom event processing");
-				}
-			}
-
+			/+
 			if (customSignalFD == -1) {
 				import core.sys.linux.sys.signalfd;
 
 				sigset_t sigset;
 				auto err = sigemptyset(&sigset);
 				assert(!err);
-				err = sigaddset(&sigset, SIGINT);
-				assert(!err);
+				//err = sigaddset(&sigset, SIGINT);
+				//assert(!err);
 				err = sigaddset(&sigset, SIGHUP);
 				assert(!err);
 				err = sigprocmask(SIG_BLOCK, &sigset, null);
@@ -4825,215 +4876,25 @@ struct EventLoopImpl {
 				ev.data.fd = customSignalFD;
 				ep.epoll_ctl(epollFd, ep.EPOLL_CTL_ADD, customSignalFD, &ev);
 			}
-		} else version(Posix) {
-			prepareEventLoop();
-			if (customEventFDRead == -1) {
-				int[2] bfr;
-				import core.sys.posix.unistd;
-				auto ret = pipe(bfr);
-				if(ret == -1) throw new Exception("pipe");
-				customEventFDRead = bfr[0];
-				customEventFDWrite = bfr[1];
-			}
-
+			+/
 		}
 
-		SimpleWindow.processAllCustomEvents(); // process events added before event FD creation
-
-		version(linux) {
-			this.mtLock();
-			scope(exit) this.mtUnlock();
-			version(X11)
-				XPending(display); // no, really
-		}
-
-		disposed = false;
-	}
-
-	bool disposed = true;
-	version(X11)
-		int displayFd = -1;
-
-	ICoreEventLoop.UnregisterToken[] unregisters;
-
-	version(with_eventloop)
-	void dispose() {}
-	else
-	void dispose() @system {
-		disposed = true;
-		loopInitialized = false;
-
-		foreach(urt; unregisters)
-			urt.unregister();
-		unregisters = null;
-
-		version(X11) {
-			if(pulseFd != -1) {
-				import unix = core.sys.posix.unistd;
-				unix.close(pulseFd);
-				pulseFd = -1;
-			}
-			if(customSignalFD != -1) {
-				import unix = core.sys.posix.unistd;
-				unix.close(customSignalFD);
-				customSignalFD = -1;
-			}
-
-			version(Emscripten) {} else
-			version(linux)
-			if(displayFd != -1) {
-				// clean up xlib fd when we exit, in case we come back later e.g. X disconnect and reconnect with new FD, don't want to still keep the old one around
-				ep.epoll_event ev = void;
-				{ import core.stdc.string : memset; memset(&ev, 0, ev.sizeof); } // this makes valgrind happy
-				ev.events = ep.EPOLLIN;
-				ev.data.fd = displayFd;
-				ep.epoll_ctl(epollFd, ep.EPOLL_CTL_DEL, displayFd, &ev);
-				displayFd = -1;
-			}
-		} else version(Windows) {
-			if(pulser !is null) {
-				pulser.destroy();
-				pulser = null;
-			}
-			if (customEventH !is null) {
-				CloseHandle(customEventH);
-				customEventH = null;
-			}
-		}
-	}
-
-	this(long pulseTimeout, void delegate() handlePulse) {
-		this.pulseTimeout = pulseTimeout;
-		this.handlePulse = handlePulse;
-		initialize(pulseTimeout);
-	}
-
-	private long pulseTimeout;
-	void delegate() handlePulse;
-
-	~this() {
-		dispose();
-	}
-
-	version(Posix)
-	ref int customEventFDRead() { return SimpleWindow.customEventFDRead; }
-	version(Posix)
-	ref int customEventFDWrite() { return SimpleWindow.customEventFDWrite; }
-	version(Posix)
-	ref int customSignalFD() { return SimpleWindow.customSignalFD; }
-	version(Windows)
-	ref auto customEventH() { return SimpleWindow.customEventH; }
-
-	version(X11) {
-		bool doXPending() {
-			bool done = false;
-
-			this.mtLock();
-			scope(exit) this.mtUnlock();
-			//{ import core.stdc.stdio; printf("*** queued: %d\n", XEventsQueued(this.display, QueueMode.QueuedAlready)); }
-			while(!done && XPending(display)) {
-				done = doXNextEvent(this.display);
-			}
-
-			return done;
-		}
-		void doXNextEventVoid() {
-			doXPending();
-		}
-	}
-
-	static bool loopInitialized = false;
-
-	version(with_eventloop) {
-		int loopHelper(bool delegate() whileCondition) {
-			// FIXME: whileCondition
-			import arsd.eventloop;
-			loop();
-			return 0;
-		}
-	} else
-	int loopHelper(bool delegate() whileCondition) {
-		version(X11) {
-			bool done = false;
-
-			XFlush(display);
-			insideXEventLoop = true;
-			scope(exit) insideXEventLoop = false;
-
-			static if(use_arsd_core) {
-				import arsd.core;
-				auto el = getThisThreadEventLoop(EventLoopType.Ui);
-
-				if(!loopInitialized) {
-					el.getTimeout = () { auto wto = SimpleWindow.eventAllQueueTimeoutMSecs(); return (wto == 0 || wto >= int.max ? -1 : cast(int)wto); };
-					unregisters ~= el.addDelegateOnLoopIteration(&doXNextEventVoid, 3);
-					unregisters ~= el.addDelegateOnLoopIteration(&SimpleWindow.processAllCustomEvents, 3);
-
-					if(customSignalFD != -1)
-					unregisters ~= el.addCallbackOnFdReadable(customSignalFD, new CallbackHelper(() {
-						version(linux) {
-							import core.sys.linux.sys.signalfd;
-							import core.sys.posix.unistd : read;
-							signalfd_siginfo info;
-							read(customSignalFD, &info, info.sizeof);
-
-							auto sig = info.ssi_signo;
-
-							if(EventLoop.get.signalHandler !is null) {
-								EventLoop.get.signalHandler()(sig);
-							} else {
-								EventLoop.get.exit();
-							}
-						}
-					}));
-
-					if(displayFd != -1)
-					unregisters ~= el.addCallbackOnFdReadable(displayFd, new CallbackHelper(() {
-						this.mtLock();
-						scope(exit) this.mtUnlock();
-						while(!done && XPending(display)) {
-							done = doXNextEvent(this.display);
-						}
-					}));
-
-					if(pulseFd != -1)
-					unregisters ~= el.addCallbackOnFdReadable(pulseFd, new CallbackHelper(() {
-						long expirationCount;
-						// if we go over the count, I ignore it because i don't want the pulse to go off more often and eat tons of cpu time...
-
-						handlePulse();
-
-						// read just to clear the buffer so poll doesn't trigger again
-						// BTW I read AFTER the pulse because if the pulse handler takes
-						// a lot of time to execute, we don't want the app to get stuck
-						// in a loop of timer hits without a chance to do anything else
-						//
-						// IOW handlePulse happens at most once per pulse interval.
-						unix.read(pulseFd, &expirationCount, expirationCount.sizeof);
-					}));
-
-					if(customEventFDRead != -1)
-					unregisters ~= el.addCallbackOnFdReadable(customEventFDRead, new CallbackHelper(() {
-						// we have some custom events; process 'em
-						import core.sys.posix.unistd : read;
-						ulong n;
-						read(customEventFDRead, &n, n.sizeof); // reset counter value to zero again
-						//{ import core.stdc.stdio; printf("custom event! count=%u\n", eventQueueUsed); }
-						//SimpleWindow.processAllCustomEvents();
-					}));
-
-					// FIXME: posix fds
-					// FIXME up?
 
 
-					loopInitialized = true;
+
+			version(OSXCocoa) {
+				if (handlePulse !is null && pulseTimeout != 0) {
+					NSTimer timer = NSTimer.schedule(pulseTimeout*1e-3,
+						cast(NSid) view, sel_registerName("simpledisplay_pulse:"),
+						null, true);
+
+				if(timer)
+					timer.invalidate();
 				}
+			}
 
-				if(whileCondition is null)
-					whileCondition = () => true;
-
-				el.run(() => !whileCondition());
-			} else version(linux) {
+			else version(linux) {
+				// FIXME: i want to delete this block just need to ensure i didn't miss anything in the arsd.core transition
 				while(!done && (whileCondition is null || whileCondition() == true) && notExited) {
 					bool forceXPending = false;
 					auto wto = SimpleWindow.eventAllQueueTimeoutMSecs();
@@ -5151,218 +5012,13 @@ struct EventLoopImpl {
 					// if we won't call `XPending()` here, libX may delay some internal event delivery.
 					// i.e. we HAVE to repeatedly call `XPending()` even if libX fd wasn't signalled!
 					xpending:
+					bool didAnything;
 					if (!done && forceXPending) {
-						done = doXPending();
+						done = doXPending(didAnything);
 					}
 				}
-			} else {
-				// Generic fallback: yes to simple pulse support,
-				// but NO timer support!
-
-				// FIXME: we could probably support the POSIX timer_create
-				// signal-based option, but I'm in no rush to write it since
-				// I prefer the fd-based functions.
-				while (!done && (whileCondition is null || whileCondition() == true) && notExited) {
-
-					import core.sys.posix.poll;
-
-					pollfd[] pfds;
-					pollfd[32] pfdsBuffer;
-					auto len = PosixFdReader.mapping.length + 2;
-					// FIXME: i should just reuse the buffer
-					if(len < pfdsBuffer.length)
-						pfds = pfdsBuffer[0 .. len];
-					else
-						pfds = new pollfd[](len);
-
-					pfds[0].fd = display.fd;
-					pfds[0].events = POLLIN;
-					pfds[0].revents = 0;
-
-					int slot = 1;
-
-					if(customEventFDRead != -1) {
-						pfds[slot].fd = customEventFDRead;
-						pfds[slot].events = POLLIN;
-						pfds[slot].revents = 0;
-
-						slot++;
-					}
-
-					foreach(fd, obj; PosixFdReader.mapping) {
-						if(!obj.enabled) continue;
-						pfds[slot].fd = fd;
-						pfds[slot].events = POLLIN;
-						pfds[slot].revents = 0;
-
-						slot++;
-					}
-
-					auto ret = poll(pfds.ptr, slot, pulseTimeout > 0 ? cast(int) pulseTimeout : -1);
-					if(ret == -1) throw new Exception("poll");
-
-					if(ret == 0) {
-						// FIXME it may not necessarily time out if events keep coming
-						if(handlePulse !is null)
-							handlePulse();
-					} else {
-						foreach(s; 0 .. slot) {
-							if(pfds[s].revents == 0) continue;
-
-							if(pfds[s].fd == display.fd) {
-								while(!done && XPending(display)) {
-									this.mtLock();
-									scope(exit) this.mtUnlock();
-									done = doXNextEvent(this.display);
-								}
-							} else if(customEventFDRead != -1 && pfds[s].fd == customEventFDRead) {
-
-								import core.sys.posix.unistd : read;
-								ulong n;
-								read(customEventFDRead, &n, n.sizeof);
-								SimpleWindow.processAllCustomEvents();
-							} else {
-								auto obj = PosixFdReader.mapping[pfds[s].fd];
-								if(pfds[s].revents & POLLNVAL) {
-									obj.dispose();
-								} else {
-									obj.ready(pfds[s].revents);
-								}
-							}
-
-							ret--;
-							if(ret == 0) break;
-						}
-					}
-				}
-			}
-		} else
-		version(Windows) {
-
-			static if(use_arsd_core) {
-				import arsd.core;
-				auto el = getThisThreadEventLoop(EventLoopType.Ui);
-				if(!loopInitialized) {
-					el.getTimeout = () { auto wto = SimpleWindow.eventAllQueueTimeoutMSecs(); return (wto == 0 || wto >= int.max ? INFINITE : cast(int)wto); };
-					unregisters ~= el.addDelegateOnLoopIteration(&SimpleWindow.processAllCustomEvents, 3);
-					unregisters ~= el.addDelegateOnLoopIteration(function() { eventLoopRound++; }, 3);
-					loopInitialized = true;
-				}
-				el.run(() => !whileCondition());
-			} else {
-				int ret = -1;
-				MSG message;
-				while(ret != 0 && (whileCondition is null || whileCondition() == true) && notExited) {
-					eventLoopRound++;
-					auto wto = SimpleWindow.eventAllQueueTimeoutMSecs();
-					auto waitResult = MsgWaitForMultipleObjectsEx(
-						cast(int) handles.length, handles.ptr,
-						(wto == 0 ? INFINITE : wto), /* timeout */
-						0x04FF, /* QS_ALLINPUT */
-						0x0002 /* MWMO_ALERTABLE */ | 0x0004 /* MWMO_INPUTAVAILABLE */);
-
-					SimpleWindow.processAllCustomEvents(); // anyway
-					enum WAIT_OBJECT_0 = 0;
-					if(waitResult >= WAIT_OBJECT_0 && waitResult < handles.length + WAIT_OBJECT_0) {
-						auto h = handles[waitResult - WAIT_OBJECT_0];
-						if(auto e = h in WindowsHandleReader.mapping) {
-							(*e).ready();
-						}
-					} else if(waitResult == handles.length + WAIT_OBJECT_0) {
-						// message ready
-						int count;
-						while(PeekMessage(&message, null, 0, 0, PM_NOREMOVE)) { // need to peek since sometimes MsgWaitForMultipleObjectsEx returns even though GetMessage can block. tbh i don't fully understand it but the docs say it is foreground activation
-							ret = GetMessage(&message, null, 0, 0);
-							if(ret == -1)
-								throw new WindowsApiException("GetMessage", GetLastError());
-							TranslateMessage(&message);
-							DispatchMessage(&message);
-
-							count++;
-							if(count > 10)
-								break; // take the opportunity to catch up on other events
-
-							if(ret == 0) { // WM_QUIT
-								EventLoop.quitApplication();
-								break;
-							}
-						}
-					} else if(waitResult == 0x000000C0L /* WAIT_IO_COMPLETION */) {
-						SleepEx(0, true); // I call this to give it a chance to do stuff like async io
-					} else if(waitResult == 258L /* WAIT_TIMEOUT */) {
-						// timeout, should never happen since we aren't using it
-					} else if(waitResult == 0xFFFFFFFF) {
-							// failed
-							throw new WindowsApiException("MsgWaitForMultipleObjectsEx", GetLastError());
-					} else {
-						// idk....
-					}
-				}
-			}
-
-			// return message.wParam;
-			return 0;
-		} version (OSXCocoa) {
-
-			static assert(use_arsd_core);
-
-			/+
-			if (handlePulse !is null && pulseTimeout != 0) {
-				NSTimer timer = NSTimer.schedule(pulseTimeout*1e-3,
-					cast(NSid) view, sel_registerName("simpledisplay_pulse:"),
-					null, true);
-
-
-			if(timer)
-				timer.invalidate();
 			}
 			+/
-
-			import arsd.core;
-			auto el = getThisThreadEventLoop(EventLoopType.Ui);
-			if(!loopInitialized) {
-				unregisters ~= el.addDelegateOnLoopIteration(&SimpleWindow.processAllCustomEvents, 3);
-				loopInitialized = true;
-				sdpyPrintDebugString("one");
-				NSApp.run();
-				sdpyPrintDebugString("here");
-			}
-
-				sdpyPrintDebugString("arsd.core loop starting");
-			el.run(() => !whileCondition());
-
-				sdpyPrintDebugString("kiio all done");
-
-			return 0;
-		} else {
-			return 0;
-		}
-	}
-
-	int run(bool delegate() whileCondition = null) {
-		if(disposed)
-			initialize(this.pulseTimeout);
-
-		version(X11) {
-			try {
-				return loopHelper(whileCondition);
-			} catch(XDisconnectException e) {
-				if(e.userRequested) {
-					foreach(item; CapableOfHandlingNativeEvent.nativeHandleMapping)
-						item.discardConnectionState();
-					XCloseDisplay(XDisplayConnection.display);
-				}
-
-				XDisplayConnection.display = null;
-
-				this.dispose();
-
-				throw e;
-			}
-		} else {
-			return loopHelper(whileCondition);
-		}
-	}
 }
 
 
@@ -6314,11 +5970,43 @@ Pixmap transparencyMaskFromMemoryImage(MemoryImage i, Window window) {
 		slow could lock up the event loop. It now guarantees other things will
 		get a chance to run between timer calls, even if that means not keeping up
 		with the requested interval.
+
+		On October 27, 2026, it changed to wrap an [arsd.core.UserModeTimer] instead
+		of using operating system facilities. This should generally have little effect
+		because it was all single threaded waitable timers anyway and thus they'd run
+		at the same time.
 */
-version(with_timer) {
-static if(use_arsd_core) {
-	alias Timer = arsd.core.Timer; // FIXME should probably wrap it for a stable api
-} else
+class Timer {
+	private arsd.core.UserModeTimer umt;
+	private void delegate() onPulse;
+
+	/++
+	+/
+	this(int intervalInMilliseconds, void delegate() onPulse) @trusted {
+		this.onPulse = onPulse;
+		changeTime(intervalInMilliseconds);
+	}
+
+	alias dispose = destroy;
+
+	/// Stop and destroy the timer object.
+	void destroy() {
+		if(umt)
+			umt.cancel();
+		umt = null;
+	}
+
+	/++
+	+/
+	void changeTime(int intervalInMilliseconds) {
+		if(umt)
+			umt.cancel();
+		import core.time : msecs;
+		umt = new UserModeTimer(intervalInMilliseconds.msecs, onPulse, true);
+	}
+}
+/+
+version(none)
 class Timer {
 // FIXME: needs pause and unpause
 	// FIXME: I might add overloads for ones that take a count of
@@ -6364,17 +6052,10 @@ class Timer {
 			if(timerfd_settime(fd, 0, &value, null) == -1)
 				throw new Exception("couldn't make pulse timer");
 
-			version(with_eventloop) {
-				import arsd.eventloop;
-				addFileEventListeners(fd, &trigger, null, null);
-			} else {
-				prepareEventLoop();
-
-				ep.epoll_event ev = void;
-				ev.events = ep.EPOLLIN;
-				ev.data.fd = fd;
-				ep.epoll_ctl(epollFd, ep.EPOLL_CTL_ADD, fd, &ev);
-			}
+			ep.epoll_event ev = void;
+			ev.events = ep.EPOLLIN;
+			ev.data.fd = fd;
+			ep.epoll_ctl(epollFd, ep.EPOLL_CTL_ADD, fd, &ev);
 		} else featureNotImplemented();
 	}
 
@@ -6413,16 +6094,11 @@ class Timer {
 			import unix = core.sys.posix.unistd;
 			static import ep = core.sys.linux.epoll;
 
-			version(with_eventloop) {
-				import arsd.eventloop;
-				removeFileEventListeners(fd);
-			} else {
-				ep.epoll_event ev = void;
-				ev.events = ep.EPOLLIN;
-				ev.data.fd = fd;
+			ep.epoll_event ev = void;
+			ev.events = ep.EPOLLIN;
+			ev.data.fd = fd;
 
-				ep.epoll_ctl(epollFd, ep.EPOLL_CTL_DEL, fd, &ev);
-			}
+			ep.epoll_ctl(epollFd, ep.EPOLL_CTL_DEL, fd, &ev);
 			unix.close(fd);
 			mapping.remove(fd);
 		}
@@ -6523,7 +6199,7 @@ class Timer {
 	} else version(OSXCocoa) {
 	} else static assert(0, "timer not supported");
 }
-}
++/
 
 version(Windows)
 private int eventLoopRound;
@@ -6541,33 +6217,16 @@ class WindowsHandleReader {
 		enable();
 	}
 
-	static if(use_arsd_core)
-		ICoreEventLoop.UnregisterToken unregisterToken;
+	ICoreEventLoop.UnregisterToken unregisterToken;
 
 	///
 	void enable() {
-		static if(use_arsd_core) {
-			unregisterToken = getThisThreadEventLoop(EventLoopType.Ui).addCallbackOnHandleReady(handle, new CallbackHelper(&ready));
-		} else {
-			auto el = EventLoop.get().impl;
-			el.handles ~= handle;
-		}
+		unregisterToken = getThisThreadEventLoop(EventLoopType.Ui).addCallbackOnHandleReady(handle, &ready);
 	}
 
 	///
 	void disable() {
-		static if(use_arsd_core) {
-			unregisterToken.unregister();
-		} else {
-			auto el = EventLoop.get().impl;
-			for(int i = 0; i < el.handles.length; i++) {
-				if(el.handles[i] is handle) {
-					el.handles[i] = el.handles[$-1];
-					el.handles = el.handles[0 .. $-1];
-					return;
-				}
-			}
-		}
+		unregisterToken.unregister();
 	}
 
 	void dispose() {
@@ -6610,66 +6269,32 @@ class PosixFdReader {
 
 		mapping[fd] = this;
 
-		version(with_eventloop) {
-			import arsd.eventloop;
-			addFileEventListeners(fd, &readyel);
-		} else {
-			enable();
-		}
+		enable();
 	}
 
 	bool captureReads;
 	bool captureWrites;
 
-	static if(use_arsd_core) {
-		import arsd.core;
-		ICoreEventLoop.UnregisterToken unregisterToken;
-	}
+	import arsd.core;
+	ICoreEventLoop.UnregisterToken unregisterToken;
 
-	version(with_eventloop) {} else
 	///
 	void enable() @system {
 		enabled = true;
 
-		static if(use_arsd_core) {
-			unregisterToken = getThisThreadEventLoop(EventLoopType.Ui).addCallbackOnFdReadable(fd, new CallbackHelper(
-				() { onReady(fd, true, false); }
-			));
-			// FIXME: what if it is writeable?
-
-		} else version(linux) {
-			prepareEventLoop();
-			static import ep = core.sys.linux.epoll;
-			ep.epoll_event ev = void;
-			ev.events = (captureReads ? ep.EPOLLIN : 0) | (captureWrites ? ep.EPOLLOUT : 0);
-			// writeln("enable ", fd, " ", captureReads, " ", captureWrites);
-			ev.data.fd = fd;
-			ep.epoll_ctl(epollFd, ep.EPOLL_CTL_ADD, fd, &ev);
-		} else {
-
-		}
+		unregisterToken = getThisThreadEventLoop(EventLoopType.Ui).addCallbackOnFdReadable(fd,
+			() { onReady(fd, true, false); }
+		);
+		// FIXME: what if it is writeable?
 	}
 
-	version(with_eventloop) {} else
 	///
 	void disable() @system {
 		enabled = false;
 
-		static if(use_arsd_core) {
-			unregisterToken.unregister();
-		} else
-		version(linux) {
-			prepareEventLoop();
-			static import ep = core.sys.linux.epoll;
-			ep.epoll_event ev = void;
-			ev.events = (captureReads ? ep.EPOLLIN : 0) | (captureWrites ? ep.EPOLLOUT : 0);
-			// writeln("disable ", fd, " ", captureReads, " ", captureWrites);
-			ev.data.fd = fd;
-			ep.epoll_ctl(epollFd, ep.EPOLL_CTL_DEL, fd, &ev);
-		}
+		unregisterToken.unregister();
 	}
 
-	version(with_eventloop) {} else
 	///
 	void dispose() {
 		if(enabled)
@@ -6680,11 +6305,6 @@ class PosixFdReader {
 	}
 
 	void delegate(int, bool, bool) onReady;
-
-	version(with_eventloop)
-	void readyel() {
-		onReady(fd, true, true);
-	}
 
 	void ready(uint flags) {
 		version(Emscripten) {
@@ -9578,6 +9198,17 @@ class OperatingSystemFont : MeasurableFont {
 		isMonospace_ = (tm.tmPitchAndFamily & TMPF_FIXED_PITCH) == 0;
 	}
 
+	// this should be called once and only one, immediately after loading, to adjust the font info. this may change.
+	void scaleFontInfoWithDpi(int dpi) {
+		version(Windows) {
+			width_ = width_ * dpi / 96;
+			height_ = height_ * dpi / 96;
+			ascent_ = ascent_ * dpi / 96;
+			descent_ = descent_ * dpi / 96;
+		}
+		// other platforms intentionally left blank at this time
+	}
+
 
 	/++
 		`name` is a font name, but it can also be a more complicated string parsed in an OS-specific way.
@@ -11268,7 +10899,8 @@ void runInGuiThreadAsync(void delegate() dg, void delegate(Exception) nothrow ha
 	}
 }
 
-private void runPendingRunInGuiThreadDelegates() {
+private bool runPendingRunInGuiThreadDelegates() {
+	bool didAnything;
 	more:
 	RunQueueMember* next;
 	synchronized(runInGuiThreadLock) {
@@ -11283,6 +10915,7 @@ private void runPendingRunInGuiThreadDelegates() {
 	if(next) {
 		try {
 			next.dg();
+			didAnything = true;
 			next.thrown = null;
 		} catch(Throwable t) {
 			next.thrown = t;
@@ -11293,6 +10926,8 @@ private void runPendingRunInGuiThreadDelegates() {
 
 		goto more;
 	}
+
+	return didAnything;
 }
 
 private void claimGuiThread() nothrow {
@@ -13485,16 +13120,7 @@ version(Windows) {
 					if (this.onDestroyed !is null) try { this.onDestroyed(); } catch (Exception e) {} // sorry
 					SimpleWindow.nativeMapping.remove(hwnd);
 					CapableOfHandlingNativeEvent.nativeHandleMapping.remove(hwnd);
-
-					bool anyImportant = false;
-					foreach(SimpleWindow w; SimpleWindow.nativeMapping)
-						if(w.beingOpenKeepsAppOpen) {
-							anyImportant = true;
-							break;
-						}
-					if(!anyImportant) {
-						PostQuitMessage(0);
-					}
+					this.beingOpenKeepsAppOpen = false; // to unregister it from the event loop
 				break;
 				case 0x02E0 /*WM_DPICHANGED*/:
 					this.actualDpi_ = LOWORD(wParam); // hiword is the y param but it is the same per docs
@@ -14427,6 +14053,7 @@ version(X11) {
 		}
 
 		void drawRectangle(int x, int y, int width, int height) {
+			// FIXME handle the -2 better if tiny rect
 			if(backgroundIsNotTransparent) {
 				swapColors();
 				XFillRectangle(display, d, gc, x+1, y+1, width-2, height-2); // Need to ensure pixels are only drawn once...
@@ -15487,7 +15114,7 @@ mixin DynamicLoad!(XRandr, "Xrandr", 2, XRandrLibrarySuccessfullyLoaded) XRandrL
 			}
 		}
 
-		static void unregisterImage (Image img) {
+		static void unregisterImage (void* img) {
 			if (!imglistLocked && img !is null) {
 				import core.stdc.stdlib : free;
 				ImgList* prev = null;
@@ -15575,10 +15202,6 @@ mixin DynamicLoad!(XRandr, "Xrandr", 2, XRandrLibrarySuccessfullyLoaded) XRandrL
 				Bool sup;
 				XkbSetDetectableAutoRepeat(display, 1, &sup); // so we will not receive KeyRelease until key is really released
 				createXIM();
-				version(with_eventloop) {
-					import arsd.eventloop;
-					addFileEventListeners(display.fd, &eventListener, null, null);
-				}
 			}
 
 			return display;
@@ -15587,16 +15210,6 @@ mixin DynamicLoad!(XRandr, "Xrandr", 2, XRandrLibrarySuccessfullyLoaded) XRandrL
 		extern(C)
 		static int x11ioerrCB(Display* dpy) {
 			throw new XDisconnectException(false);
-		}
-
-		version(with_eventloop) {
-			import arsd.eventloop;
-			static void eventListener(OsFileHandle fd) {
-				//this.mtLock();
-				//scope(exit) this.mtUnlock();
-				while(XPending(display))
-					doXNextEvent(display);
-			}
 		}
 
 		// close connection on program exit -- we need this to properly free all images
@@ -15613,11 +15226,6 @@ mixin DynamicLoad!(XRandr, "Xrandr", 2, XRandrLibrarySuccessfullyLoaded) XRandrL
 		static void close() {
 			if(display is null)
 				return;
-
-			version(with_eventloop) {
-				import arsd.eventloop;
-				removeFileEventListeners(display.fd);
-			}
 
 			// now remove all registered images to prevent shared memory leaks
 			freeImages();
@@ -15767,11 +15375,11 @@ mixin DynamicLoad!(XRandr, "Xrandr", 2, XRandrLibrarySuccessfullyLoaded) XRandrL
 			}
 		}
 
-		void dispose() {
+		static void staticDispose(void* toPassToUnregister, XImage* handle, bool usingXshm, XShmSegmentInfo shminfo) {
 			// note: this calls free(rawData) for us
 			if(handle) {
 				if (usingXshm) {
-					XDisplayConnection.unregisterImage(this);
+					XDisplayConnection.unregisterImage(toPassToUnregister);
 					if (XDisplayConnection.get()) XShmDetach(XDisplayConnection.get(), &shminfo);
 				}
 				XDestroyImage(handle);
@@ -15781,6 +15389,21 @@ mixin DynamicLoad!(XRandr, "Xrandr", 2, XRandrLibrarySuccessfullyLoaded) XRandrL
 				}
 				handle = null;
 			}
+
+		}
+
+		void dispose() {
+			/+
+				import core.memory;
+				import core.stdc.stdio;
+				if(core.memory.GC.inFinalizer)
+					printf("triggered\n");
+			+/
+
+			// this must be run on the gui thread or else it might hit a deadlock w/ the X connection
+			if(handle)
+				cleanupQueue.queue!staticDispose(cast(void*) this, handle, usingXshm, shminfo);
+			handle = null;
 		}
 
 		Color getPixel(int x, int y) @system {
@@ -16457,21 +16080,6 @@ mixin DynamicLoad!(XRandr, "Xrandr", 2, XRandrLibrarySuccessfullyLoaded) XRandrL
 		*/
 
 		void closeWindow() {
-			// I can't close this or a child window closing will
-			// break events for everyone. So I'm just leaking it right
-			// now and that is probably perfectly fine...
-			version(none)
-			if (customEventFDRead != -1) {
-				import core.sys.posix.unistd : close;
-				auto same = customEventFDRead == customEventFDWrite;
-
-				close(customEventFDRead);
-				if(!same)
-					close(customEventFDWrite);
-				customEventFDRead = -1;
-				customEventFDWrite = -1;
-			}
-
 			version(without_opengl) {} else
 			if(glc !is null) {
 				glXDestroyContext(display, glc);
@@ -16614,9 +16222,6 @@ version(X11) {
 			XRefreshKeyboardMapping(&e.xmapping);
 			return false;
 		}
-
-		version(with_eventloop)
-			import arsd.eventloop;
 
 		if(SimpleWindow.handleNativeGlobalEvent !is null) {
 			// see windows impl's comments
@@ -17107,24 +16712,19 @@ version(X11) {
 					win.xic = null; // just in case
 				}
 				SimpleWindow.nativeMapping.remove(e.xdestroywindow.window);
-				bool anyImportant = false;
-				foreach(SimpleWindow w; SimpleWindow.nativeMapping)
-					if(w.beingOpenKeepsAppOpen) {
-						anyImportant = true;
-						break;
-					}
-				if(!anyImportant) {
+				win.beingOpenKeepsAppOpen = false; // to unregister it from the event loop
+
+				/+
+				if(!SimpleWindow.anyImportantWindowsStillOpen) {
 					EventLoop.quitApplication();
 					done = true;
 				}
+				+/
 			}
 			auto window = e.xdestroywindow.window;
 			if(window in CapableOfHandlingNativeEvent.nativeHandleMapping)
 				CapableOfHandlingNativeEvent.nativeHandleMapping.remove(window);
 
-			version(with_eventloop) {
-				if(done) exit();
-			}
 		  break;
 
 		  case EventType.MotionNotify:
@@ -17154,9 +16754,6 @@ version(X11) {
 					}
 				}
 			}
-
-		  	version(with_eventloop)
-				send(mouse);
 		  break;
 		  case EventType.ButtonPress:
 		  case EventType.ButtonRelease:
@@ -17205,8 +16802,6 @@ version(X11) {
 					(*win).handleMouseEvent(mouse);
 				}
 			}
-			version(with_eventloop)
-				send(mouse);
 		  break;
 
 		  case EventType.GenericEvent:
@@ -17367,9 +16962,6 @@ version(X11) {
 						win.handleCharEvent(ch);
 				}
 			}
-
-			version(with_eventloop)
-				send(ke);
 		  break;
 		  default:
 		}
@@ -19549,9 +19141,7 @@ struct Visual
 		override void applicationDidFinishLaunching(NSNotification notification) @selector("applicationDidFinishLaunching:") {
 			NSApplication.shared_.activateIgnoringOtherApps(false);
 
-			sdpyPrintDebugString("before");
 			NSApp.stop(cast(void*) NSApp); // stop NSApp.run and let arsd.core event loop take over...
-			sdpyPrintDebugString("after");
 		}
 		override bool applicationShouldTerminateAfterLastWindowClosed(NSNotification notification) @selector("applicationShouldTerminateAfterLastWindowClosed:") {
 			return true;
@@ -19580,17 +19170,7 @@ struct Visual
 				SimpleWindow.nativeMapping.remove(window);
 				// FIXME: this makes a ref to typeinfo apparently
 				CapableOfHandlingNativeEvent.nativeHandleMapping.remove(window);
-
-				bool anyImportant = false;
-				foreach(SimpleWindow w; SimpleWindow.nativeMapping)
-					if(w.beingOpenKeepsAppOpen) {
-						anyImportant = true;
-						break;
-					}
-				if(!anyImportant) {
-					EventLoop.quitApplication();
-				}
-
+				sw.beingOpenKeepsAppOpen = false; // to unregister it from the event loop
 			}
 		}
 
@@ -19723,10 +19303,15 @@ struct Visual
 
 		override void keyDown(NSEvent event) @selector("keyDown:") {
 			// the event may have multiple characters, and we send them all at once.
-			if (simpleWindow.handleCharEvent) {
+			if (simpleWindow.handleCharEvent && event.characters) {
 				auto chars = DeifiedNSString(event.characters);
-				foreach (dchar dc; chars.str)
+				foreach (dchar dc; chars.str) {
+					if(dc >= 0xF700 && dc <= 0xF8FF)
+						continue; // Apple's special key code area for arrows, etc
+					if(dc == 127)
+						dc = '\b';
 					simpleWindow.handleCharEvent(dc);
+				}
 			}
 
 			keyHelper(event, true);
@@ -19867,6 +19452,13 @@ private:
 		void CGContextSelectFont(CGContextRef c, const(char)* name, double size, ulong textEncoding);
 		CGAffineTransform CGContextGetTextMatrix(CGContextRef c);
 		void CGContextSetTextMatrix(CGContextRef c, CGAffineTransform t);
+
+		void CGContextSetBlendMode(CGContextRef context, kCGBlendMode bm);
+
+		enum kCGBlendMode : int {
+			Normal = 0,
+			Difference = 10,
+		}
 
 		void CGImageRelease(CGImageRef image);
 	}
@@ -20013,6 +19605,14 @@ version(OSXCocoa) {
 
 		// NotYetImplementedException
 		void rasterOp(RasterOp op) {
+			final switch(op) {
+				case RasterOp.normal:
+					CGContextSetBlendMode(context, kCGBlendMode.Normal);
+				break;
+				case RasterOp.xor:
+					CGContextSetBlendMode(context, kCGBlendMode.Difference);
+				break;
+			}
 		}
 		void setClipRectangle(int, int, int, int) {
 		}
@@ -21506,25 +21106,6 @@ private string typeToGl(T)() {
 
 }
 
-version(Emscripten) {
-
-} else version(linux) {
-	version(with_eventloop) {} else {
-		private int epollFd = -1;
-		void prepareEventLoop() {
-			if(epollFd != -1)
-				return; // already initialized, no need to do it again
-			import ep = core.sys.linux.epoll;
-
-			epollFd = ep.epoll_create1(ep.EPOLL_CLOEXEC);
-			if(epollFd == -1)
-				throw new Exception("epoll create failure");
-		}
-	}
-} else version(Posix) {
-	void prepareEventLoop() {}
-}
-
 version(X11) {
 	import core.stdc.locale : LC_ALL; // rdmd fix
 	__gshared bool sdx_isUTF8Locale;
@@ -22526,18 +22107,18 @@ void enableDragAndDrop(SimpleWindow window, DropHandler handler) {
 
 			HRESULT DragEnter(IDataObject pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) {
 				DropPackage dropPackage = DropPackage(pDataObj);
-				*pdwEffect = win32DragAndDropAction(handler.dragEnter(&dropPackage));
+				*pdwEffect = win32DragAndDropAction(this.handler.dragEnter(&dropPackage));
 				return S_OK; // https://docs.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-idroptarget-dragenter
 			}
 
 			HRESULT DragLeave() {
-				handler.dragLeave();
+				this.handler.dragLeave();
 				// release the IDataObject if needed
 				return S_OK;
 			}
 
 			HRESULT DragOver(DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) {
-				auto res = handler.dragOver(Point(pt.x, pt.y)); // FIXME: translate screen coordinates back to window coordinates
+				auto res = this.handler.dragOver(Point(pt.x, pt.y)); // FIXME: translate screen coordinates back to window coordinates
 
 				*pdwEffect = win32DragAndDropAction(res.action);
 				// same as DragEnter basically
@@ -22546,7 +22127,7 @@ void enableDragAndDrop(SimpleWindow window, DropHandler handler) {
 
 			HRESULT Drop(IDataObject pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) {
 				DropPackage pkg = DropPackage(pDataObj);
-				handler.drop(&pkg);
+				this.handler.drop(&pkg);
 
 				return S_OK;
 			}
@@ -22847,7 +22428,7 @@ private int doDragDropX11(SimpleWindow window, X11SetSelectionHandler handler, D
 		window.releaseInputGrab();
 
 
-	EventLoop.get.run(() => dnding);
+	EventLoop.get.run(() => dnding); // FIXME? nested event loop trouble under the new system
 
 	return 0;
 }

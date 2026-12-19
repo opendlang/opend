@@ -41,7 +41,8 @@
 	Note: on Posix, it traps SIGINT and translates it into an input event. You should
 	keep your event loop moving and keep an eye open for this to exit cleanly; simply break
 	your event loop upon receiving a UserInterruptionEvent. (Without
-	the signal handler, ctrl+c can leave your terminal in a bizarre state.)
+	the signal handler, ctrl+c can leave your terminal in a bizarre state.) If you are using
+	an [arsd.core.SchedulableTask], it goes straight to throwing a [UserInterruptionException].
 
 	As a user, if you have to forcibly kill your program and the event doesn't work, there's still ctrl+\
 
@@ -293,6 +294,10 @@ version(TerminalDirectToEmulator) {
 	}
 }
 
+version(Windows)
+	__gshared bool interrupted = false; /// you might periodically check this in a long operation and abort if it is set. Remember it is volatile. It is also sent through the input event loop via RealTimeConsoleInput
+
+
 version(Posix) {
 	enum SIGWINCH = 28;
 	__gshared bool windowSizeChanged = false;
@@ -483,7 +488,7 @@ vt|vt100|DEC vt100 compatible:\
 
 
 # Entry for an xterm. Insert mode has been disabled.
-vs|xterm|tmux|tmux-256color|xterm-kitty|screen|screen.xterm|screen-256color|screen.xterm-256color|xterm-color|xterm-256color|vs100|xterm terminal emulator (X Window System):\
+vs|foot|xterm|tmux|tmux-256color|xterm-kitty|screen|screen.xterm|screen-256color|screen.xterm-256color|xterm-color|xterm-256color|vs100|xterm terminal emulator (X Window System):\
 	:am:bs:mi@:km:co#80:li#55:\
 	:im@:ei@:\
 	:cl=\E[H\E[J:\
@@ -1410,36 +1415,44 @@ struct Terminal {
 			threadId = GetCurrentThread();
 
 		if(guiThread is null) {
-			guiThread = new Thread( {
-				try {
-					auto window = new TerminalEmulatorWindow(&this, null);
-					mainWindow = window;
-					mainWindow.win.addEventListener((NewTerminalEvent t) {
-						auto nw = new TerminalEmulatorWindow(t.t, null);
-						t.t.tew = nw.tew;
-						t.t = null;
-						nw.show();
-					});
-					tew = window.tew;
-					window.loop();
-
-					// if the other thread doesn't terminate in a reasonable amount of time
-					// after the window closes, we're gonna terminate it by force to avoid
-					// leaving behind a background process with no obvious ui
-					if(Terminal.terminateTimeoutMsecs >= 0) {
-						auto murderThread = new Thread(() {
-							Thread.sleep(terminateTimeoutMsecs.msecs);
-							terminateTerminalProcess(threadId);
+			if(auto controller = arsd.core.inSchedulableTask()) {
+				//assert(0, "TerminalDirectToEmulator not implemented inside an arsd core SchedulableTask (it would deadlock without more code effort)");
+				auto window = new TerminalEmulatorWindow(&this, null);
+				tew = window.tew;
+				window.show;
+				arsd.core.writeln("window");
+			} else {
+				guiThread = new Thread( {
+					try {
+						auto window = new TerminalEmulatorWindow(&this, null);
+						mainWindow = window;
+						mainWindow.win.addEventListener((NewTerminalEvent t) {
+							auto nw = new TerminalEmulatorWindow(t.t, null);
+							t.t.tew = nw.tew;
+							t.t = null;
+							nw.show();
 						});
-						murderThread.isDaemon = true;
-						murderThread.start();
+						tew = window.tew;
+						window.loop();
+
+						// if the other thread doesn't terminate in a reasonable amount of time
+						// after the window closes, we're gonna terminate it by force to avoid
+						// leaving behind a background process with no obvious ui
+						if(Terminal.terminateTimeoutMsecs >= 0) {
+							auto murderThread = new Thread(() {
+								Thread.sleep(terminateTimeoutMsecs.msecs);
+								terminateTerminalProcess(threadId);
+							});
+							murderThread.isDaemon = true;
+							murderThread.start();
+						}
+					} catch(Throwable t) {
+						guiAbortProcess(t.toString());
 					}
-				} catch(Throwable t) {
-					guiAbortProcess(t.toString());
-				}
-			});
-			guiThread.start();
-			guiThread.priority = Thread.PRIORITY_MAX; // gui thread needs responsiveness
+				});
+				guiThread.start();
+				guiThread.priority = Thread.PRIORITY_MAX; // gui thread needs responsiveness
+			}
 		} else {
 			// FIXME: 64 bit builds on linux segfault with multiple terminals
 			// so that isn't really supported as of yet.
@@ -1512,6 +1525,11 @@ struct Terminal {
 			SetConsoleCP(65001); // UTF-8
 			*/
 		}
+
+		if(auto task = arsd.core.inSchedulableTask()) {
+			oldSigIntHandler = task.setSigIntHandler(&taskSigIntHandler);
+			oldSigHupHandler = task.setSigHupHandler(&taskSigHupHandler);
+		}
 	}
 
 
@@ -1530,6 +1548,11 @@ struct Terminal {
 		}
 
 		initializeVt();
+
+		if(auto task = arsd.core.inSchedulableTask()) {
+			oldSigIntHandler = task.setSigIntHandler(&taskSigIntHandler);
+			oldSigHupHandler = task.setSigHupHandler(&taskSigHupHandler);
+		}
 	}
 
 	void initializeVt() {
@@ -1713,6 +1736,23 @@ http://msdn.microsoft.com/en-us/library/windows/desktop/ms683193%28v=vs.85%29.as
 			guiThread.join();
 			guiThread = null;
 		}
+
+		if(auto task = arsd.core.inSchedulableTask()) {
+			task.setSigIntHandler(oldSigIntHandler);
+			task.setSigHupHandler(oldSigHupHandler);
+		}
+	}
+
+	private void delegate() oldSigIntHandler;
+	private void delegate() oldSigHupHandler;
+	private void taskSigIntHandler() {
+		// if we're in the arsd.core task, it might be yielded by outside things like
+		// sleeps or net requests, but since the terminal is still in scope, we can reasonably
+		// throw the exception to cancel that too.
+		throw new UserInterruptionException();
+	}
+	private void taskSigHupHandler() {
+		throw new HangupException();
 	}
 
 	// lazily initialized and preserved between calls to getline for a bit of efficiency (only a bit)
@@ -2694,7 +2734,13 @@ http://msdn.microsoft.com/en-us/library/windows/desktop/ms683193%28v=vs.85%29.as
 				terminal.writeStringRaw("\xff");
 				terminal.flush();
 				if(windowGone) forceTermination();
-				terminal.tew.terminalEmulator.syncSignal.wait();
+
+				if(auto controller = arsd.core.inSchedulableTask) {
+					while(!terminal.tew.terminalEmulator.syncSignal.tryWait)
+						controller.yieldWithUserDefinedWakeup((task) { terminal.tew.terminalEmulator.pendingTask = task; });
+				} else {
+					terminal.tew.terminalEmulator.syncSignal.wait();
+				}
 			}
 
 			terminal._cursorX = terminal.tew.terminalEmulator.cursorX;
@@ -2771,7 +2817,7 @@ http://msdn.microsoft.com/en-us/library/windows/desktop/ms683193%28v=vs.85%29.as
 						tries++;
 						goto try_again;
 					}
-					throw new Exception("Other error in read cursor position");
+					throw new arsd.core.ErrnoApiException("Other error in read cursor position", errno);
 				} else if(len == 0) {
 					throw new Exception("Couldn't get cursor position to initialize get line " ~ to!string(len) ~ " " ~ to!string(errno));
 				}
@@ -2960,6 +3006,7 @@ struct RealTimeConsoleInput {
 	}
 
 	private bool utf8MouseMode;
+	private bool sgrMouseMode;
 
 	version(Posix) {
 		private int fdOut;
@@ -3033,8 +3080,8 @@ struct RealTimeConsoleInput {
 			import std.process : environment;
 
 			if(terminal.terminalInFamily("xterm") && environment.get("MOUSE_HACK") != "1002") {
-				terminal.writeStringRaw("\033[?1003h\033[?1005h"); // full mouse tracking (1003) with utf-8 mode (1005) for exceedingly large terminals
-				utf8MouseMode = true;
+				terminal.writeStringRaw("\033[?1003h\033[?1006h"); // full mouse tracking (1003) with sgr mouse mode (1006) for exceedingly large terminals. i previously used utf-8 mouse mode (1005) but changed that because the windows pseudoterminal kinda insists on sgr.
+				sgrMouseMode = true;
 			} else if(terminal.terminalInFamily("rxvt", "screen", "tmux") || environment.get("MOUSE_HACK") == "1002") {
 				terminal.writeStringRaw("\033[?1002h"); // this is vt200 mouse with press/release and motion notification iff buttons are pressed
 			}
@@ -3077,7 +3124,9 @@ struct RealTimeConsoleInput {
 			GetConsoleMode(inputHandle, &oldInput);
 
 			DWORD mode = 0;
-			//mode |= ENABLE_PROCESSED_INPUT /* 0x01 */; // this gives Ctrl+C and automatic paste... which we probably want to be similar to linux
+			// if we're in the task, we want ctrl+c to be processed by the main loop, so will allow the system to do it
+			if(arsd.core.inSchedulableTask)
+				mode |= ENABLE_PROCESSED_INPUT /* 0x01 */;
 			//if(flags & ConsoleInputFlags.size)
 			mode |= ENABLE_WINDOW_INPUT /* 0208 */; // gives size etc
 			if(flags & ConsoleInputFlags.echo)
@@ -3132,9 +3181,9 @@ struct RealTimeConsoleInput {
 
 				if(terminal.terminalInFamily("xterm") && environment.get("MOUSE_HACK") != "1002") {
 					// this is vt200 mouse with full motion tracking, supported by xterm
-					terminal.writeStringRaw("\033[?1003h\033[?1005h");
-					utf8MouseMode = true;
-					destructor ~= (this_) { this_.terminal.writeStringRaw("\033[?1005l\033[?1003l"); };
+					terminal.writeStringRaw("\033[?1003h\033[?1006h");
+					sgrMouseMode = true;
+					destructor ~= (this_) { this_.terminal.writeStringRaw("\033[?1006l\033[?1003l"); };
 				} else if(terminal.terminalInFamily("rxvt", "screen", "tmux") || environment.get("MOUSE_HACK") == "1002") {
 					terminal.writeStringRaw("\033[?1002h"); // this is vt200 mouse with press/release and motion notification iff buttons are pressed
 					destructor ~= (this_) { this_.terminal.writeStringRaw("\033[?1002l"); };
@@ -3238,30 +3287,47 @@ struct RealTimeConsoleInput {
 		{
 			import core.sys.posix.signal;
 			sigaction_t n;
-			n.sa_handler = &interruptSignalHandler;
-			n.sa_mask = cast(sigset_t) 0;
-			n.sa_flags = 0;
-			sigaction(SIGINT, &n, &oldSigIntr);
-		}
-
-		{
-			import core.sys.posix.signal;
-			sigaction_t n;
-			n.sa_handler = &hangupSignalHandler;
-			n.sa_mask = cast(sigset_t) 0;
-			n.sa_flags = 0;
-			sigaction(SIGHUP, &n, &oldHupIntr);
-		}
-
-		{
-			import core.sys.posix.signal;
-			sigaction_t n;
 			n.sa_handler = &continueSignalHandler;
 			n.sa_mask = cast(sigset_t) 0;
 			n.sa_flags = 0;
 			sigaction(SIGCONT, &n, &oldContIntr);
 		}
 
+		if(auto controller = arsd.core.inSchedulableTask()) {
+			oldSigIntHandler = controller.setSigIntHandler(&taskSigIntHandler);
+			oldSigHupHandler = controller.setSigHupHandler(&taskSigHupHandler);
+		} else {
+			// if not in the arsd.core task, will install globally
+			{
+				import core.sys.posix.signal;
+				sigaction_t n;
+				n.sa_handler = &interruptSignalHandler;
+				n.sa_mask = cast(sigset_t) 0;
+				n.sa_flags = 0;
+				sigaction(SIGINT, &n, &oldSigIntr);
+			}
+
+			{
+				import core.sys.posix.signal;
+				sigaction_t n;
+				n.sa_handler = &hangupSignalHandler;
+				n.sa_mask = cast(sigset_t) 0;
+				n.sa_flags = 0;
+				sigaction(SIGHUP, &n, &oldHupIntr);
+			}
+		}
+
+	}
+
+	void taskSigIntHandler() {
+		interrupted = true;
+		if(sigIntExtension)
+			sigIntExtension();
+	}
+
+	private void taskSigHupHandler() {
+		version(Posix)
+		hangedUp = true;
 	}
 
 	void fdReadyReader() {
@@ -3320,6 +3386,9 @@ struct RealTimeConsoleInput {
 	bool _suppressDestruction;
 	bool _initialized = false;
 
+	void delegate() oldSigIntHandler;
+	void delegate() oldSigHupHandler;
+
 	~this() {
 		if(!_initialized)
 			return;
@@ -3346,8 +3415,13 @@ struct RealTimeConsoleInput {
 				// restoration
 				sigaction(SIGWINCH, &oldSigWinch, null);
 			}
-			sigaction(SIGINT, &oldSigIntr, null);
-			sigaction(SIGHUP, &oldHupIntr, null);
+			if(auto controller = arsd.core.inSchedulableTask) {
+				controller.setSigIntHandler(oldSigIntHandler);
+				controller.setSigHupHandler(oldSigHupHandler);
+			} else {
+				sigaction(SIGINT, &oldSigIntr, null);
+				sigaction(SIGHUP, &oldHupIntr, null);
+			}
 			sigaction(SIGCONT, &oldContIntr, null);
 		}
 
@@ -3496,7 +3570,12 @@ struct RealTimeConsoleInput {
 				//return -1;
 			if(terminal.tew.terminalEmulator.pendingForApplication.length == 0) {
 				if(windowGone) forceTermination();
-				terminal.tew.terminalEmulator.outgoingSignal.wait();
+				if(auto controller = arsd.core.inSchedulableTask) {
+					while(!terminal.tew.terminalEmulator.outgoingSignal.tryWait())
+						controller.yieldWithUserDefinedWakeup((task) { terminal.tew.terminalEmulator.pendingTask = task; });
+				} else {
+					terminal.tew.terminalEmulator.outgoingSignal.wait();
+				}
 			}
 			synchronized(terminal.tew.terminalEmulator) {
 				if(terminal.tew.terminalEmulator.pendingForApplication.length == 0) {
@@ -3541,12 +3620,15 @@ struct RealTimeConsoleInput {
 
 					if(auto controls = arsd.core.inSchedulableTask) {
 						controls.yieldUntilReadable(fdIn);
+						if(interrupted && interruptable) {
+							return -1;
+						}
 						goto try_again;
 					} else {
 						import core.thread;
 						Thread.sleep(1.msecs);
 						goto try_again;
-					}
+				}
 				} else {
 					import std.conv;
 					throw new Exception("read failed " ~ to!string(errno));
@@ -3727,6 +3809,8 @@ struct RealTimeConsoleInput {
 		version(TerminalDirectToEmulator) {
 			if(terminal.usingDirectEmulator) {
 				(cast(Terminal*) terminal).tew.terminalEmulator.outgoingSignal.notify();
+				if(auto pendingTask = (cast(Terminal*) terminal).tew.terminalEmulator.pendingTask)
+					pendingTask.scheduleOnThisThread();
 				return;
 			}
 		}
@@ -4036,10 +4120,10 @@ struct RealTimeConsoleInput {
 			while(sequenceLength < sequence.length) {
 				auto n = nextRaw();
 				sequence[sequenceLength++] = cast(char) n;
-				// I think a [ is supposed to termiate a CSI sequence
+				// I think a [ is supposed to terminate a CSI sequence
 				// but the Linux console sends CSI[A for F1, so I'm
 				// hacking it to accept that too
-				if(n >= 0x40 && !(sequenceLength == 3 && n == '['))
+				if(n >= 0x40 && n <= 0x7E && !(sequenceLength == 3 && n == '['))
 					break;
 			}
 
@@ -4118,8 +4202,102 @@ struct RealTimeConsoleInput {
 			return null;
 		}
 
-
 		InputEvent[] doEscapeSequence(in char[] sequence) {
+
+			if(sequence.length > 3 && sequence[0 .. 3] == "\033[<") {
+				// sgr mouse event
+				int sequencePos = 3;
+				char c = sequence[sequencePos++];
+
+				bool getNext(out int what) {
+					int number = 0;
+
+					do {
+						if(c >= '0' && c <= '9') {
+							c -= '0';
+							number *= 10;
+							number += c;
+						} else return true;
+
+						c = sequence[sequencePos++];
+					} while(c != ';' && c != 'm' && c != 'M');
+
+					what = number;
+
+					return false;
+				}
+
+				int buttonCode, x, y;
+				bool isRelease;
+				if(sgrMouseMode) {
+
+					if(getNext(buttonCode))
+						return null;
+
+					c = sequence[sequencePos++];
+
+					if(getNext(x))
+						return null;
+
+					c = sequence[sequencePos++];
+
+					if(getNext(y))
+						return null;
+
+					if(c == 'm') {
+						isRelease = true;
+					}
+					else if(c == 'M')
+						isRelease = false;
+					else
+						return null;
+
+
+					int buttonNumber;
+
+					buttonNumber = (buttonCode & 0b11);
+					if(buttonCode & 64)
+						buttonNumber += 3; // button 4 and 5 are sent as like button 1 and 2, but code | 64
+					if(buttonCode & 128)
+						buttonNumber += 7; // other buttons even furtehr
+
+					// note: buttonNumber == 0 means button 1 at this point
+					buttonNumber++; // hence this
+
+					// apparently this considers middle to be button 2. but i want middle to be button 3.
+					if(buttonNumber == 2)
+						buttonNumber = 3;
+					else if(buttonNumber == 3)
+						buttonNumber = 2;
+
+					auto modifiers = buttonCode & (0b0001_1100);
+						// 4 == shift
+						// 8 == meta
+						// 16 == control
+
+					MouseEvent m;
+
+					if(buttonCode & 32) {
+						m.eventType = MouseEvent.Type.Moved;
+					} else {
+						m.eventType = isRelease ? MouseEvent.Type.Released : MouseEvent.Type.Pressed;
+					}
+
+					if(buttonNumber == 0)
+						m.buttons = 0; // we don't actually know :(
+					else
+						m.buttons = 1 << (buttonNumber - 1); // I prefer flags so that's how we do it
+					m.x = x - 1;
+					m.y = y - 1;
+					m.modifierState = modifiers;
+
+					return [InputEvent(m, terminal)];
+				} else {
+					return null;
+				}
+			}
+
+
 			switch(sequence) {
 				case "\033[200~":
 					// bracketed paste begin
@@ -4201,7 +4379,6 @@ struct RealTimeConsoleInput {
 						x = cast(int) (/*nextChar*/(nextRaw())) - 33; /* they encode value + 32, but make upper left 1,1. I want it to be 0,0 */
 						y = cast(int) (/*nextChar*/(nextRaw())) - 33; /* ditto */
 					}
-
 
 					bool isRelease = (buttonCode & 0b11) == 3;
 					int buttonNumber;
@@ -4651,7 +4828,11 @@ struct MouseEvent {
 		Middle = 4, /// .
 		Right = 2, /// .
 		ScrollUp = 8, /// .
-		ScrollDown = 16 /// .
+		ScrollDown = 16, /// .
+		ScrollLeft = 32,
+		ScrollRight = 64,
+		Back = 128,
+		Forward = 256,
 	}
 	uint buttons; /// A mask of Button
 	int x; /// 0 == left side
@@ -9165,7 +9346,7 @@ version(TerminalDirectToEmulator) {
 		@menu("&History") {
 			@tip("Saves the currently visible content to a file")
 			void Save() {
-				getSaveFileName((string name) {
+				this.getSaveFileName((string name) {
 					if(name.length) {
 						try
 							tew.terminalEmulator.writeScrollbackToFile(name);
@@ -9198,7 +9379,7 @@ version(TerminalDirectToEmulator) {
 					bool caseSensitive;
 				}
 
-				dialog((FilterParams p) {
+				this.dialog((FilterParams p) {
 					auto nw = new TerminalEmulatorWindow(null, this);
 
 					nw.parentWindow.win.handleCharEvent = null; // kinda a hack... i just don't want it ever turning off scroll lock...
@@ -9237,6 +9418,8 @@ version(TerminalDirectToEmulator) {
 				if(tew.term) {
 					tew.term.windowSizeChanged = true;
 					tew.terminalEmulator.outgoingSignal.notify();
+					if(auto pendingTask = tew.terminalEmulator.pendingTask)
+						pendingTask.scheduleOnThisThread();
 				}
 				tew.redraw();
 			}
@@ -9332,6 +9515,9 @@ version(TerminalDirectToEmulator) {
 				terminalEmulator.incomingSignal.notify();
 				terminalEmulator.syncSignal.notify();
 
+				if(terminalEmulator.pendingTask)
+					terminalEmulator.pendingTask.scheduleOnThisThread();
+
 				windowGone = true;
 			});
 
@@ -9339,6 +9525,9 @@ version(TerminalDirectToEmulator) {
 				terminalEmulator.sendRawInput(ie.data);
 				this.redraw();
 				terminalEmulator.incomingSignal.notify();
+
+				if(terminalEmulator.pendingTask)
+					terminalEmulator.pendingTask.scheduleOnThisThread();
 			});
 		}
 
@@ -9349,7 +9538,12 @@ version(TerminalDirectToEmulator) {
 			if(this.parentWindow) {
 				this.parentWindow.win.postEvent(new InputEventInternal(data));
 				if(windowGone) forceTermination();
-				terminalEmulator.incomingSignal.wait(); // blocking write basically, wait until the TE confirms the receipt of it
+				if(auto controller = arsd.core.inSchedulableTask()) {
+					while(!terminalEmulator.incomingSignal.tryWait)
+						controller.yieldWithUserDefinedWakeup((task) { terminalEmulator.pendingTask = task; });
+				} else {
+					terminalEmulator.incomingSignal.wait(); // blocking write basically, wait until the TE confirms the receipt of it
+				}
 			}
 		}
 
@@ -9414,6 +9608,8 @@ version(TerminalDirectToEmulator) {
 			if(widget && widget.term)
 				widget.term.windowSizeChanged = true;
 			outgoingSignal.notify();
+			if(pendingTask)
+				pendingTask.scheduleOnThisThread();
 			redraw();
 		}
 
@@ -9525,6 +9721,8 @@ version(TerminalDirectToEmulator) {
 					last = idx + 1;
 					waitingForInboundSync = false;
 					syncSignal.notify();
+					if(pendingTask)
+						pendingTask.scheduleOnThisThread();
 					continue;
 				}
 				if(ch == 10) {
@@ -9553,6 +9751,7 @@ version(TerminalDirectToEmulator) {
 		Semaphore syncSignal;
 		Semaphore outgoingSignal;
 		Semaphore incomingSignal;
+		arsd.core.SchedulableTask pendingTask;
 
 		private shared(bool) waitingForInboundSync;
 
@@ -9561,6 +9760,8 @@ version(TerminalDirectToEmulator) {
 				pendingForApplication ~= cast(const(ubyte)[]) what;
 			}
 			outgoingSignal.notify();
+			if(pendingTask)
+				pendingTask.scheduleOnThisThread();
 		}
 
 		@property int width() { return screenWidth; }
@@ -9752,6 +9953,8 @@ version(TerminalDirectToEmulator) {
 			if(widget && widget.term) {
 				widget.term.interrupted = true;
 				outgoingSignal.notify();
+				if(pendingTask)
+					pendingTask.scheduleOnThisThread();
 			}
 		}
 

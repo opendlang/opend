@@ -130,11 +130,25 @@ interface Database {
 	+/
 	bool isAlive();
 
+	/++
+		Returns the SQLSTATE error code associated with a result, if available.
+
+		`SqlState.init` is returned if it is not available or not implemented by the driver.
+
+		History:
+			Added September 15, 2026
+	+/
+	SqlState sqlState(ResultSet rs);
+
 	/// Prepared statement api
 	/*
 	PreparedStatement prepareStatement(string sql, int numberOfArguments);
 
 	*/
+}
+
+struct SqlState {
+	char[5] code = 0;
 }
 
 // Added Oct 26, 2021
@@ -215,7 +229,7 @@ struct DatabaseDatum {
 	/++
 		For compatibility with earlier versions of the api, all data can easily convert to string implicitly and opCast keeps to!x(this) working.
 
-		The toArsdJsVar one is in particular subject to change.
+		The toArsdJsvar one is in particular subject to change.
 	+/
 	alias toString this;
 
@@ -226,7 +240,14 @@ struct DatabaseDatum {
 	}
 
 	/// ditto
-	string toArsdJsVar() { return this.toString; }
+	auto toArsdJsvar()() {
+		import arsd.jsvar;
+		// FIXME: try to handle numeric and var and such too
+		if(this.isNull())
+			return var(null);
+		else
+			return var(this.toString());
+	}
 
 	/++
 		Explicit indicator that you want a NULL value for the database.
@@ -440,7 +461,7 @@ struct PooledConnection(ConnectionPoolType) {
 
 	~this() {
 		import core.memory;
-		if(GC.inFinalizer)
+		if(pool is null || GC.inFinalizer) // check for double destruction and gc might have already destroyed member
 			return;
 		if(!discarded && dli.db.isAlive) {
 			// FIXME: a connection must not be returned to the pool unless it is both alive and idle; any pending query work would screw up the next user
@@ -476,6 +497,16 @@ struct PooledConnection(ConnectionPoolType) {
 			return new QueryResult!queryMetadata(dli.db.queryImpl(asSql, variantsFromInterpolatedArgs(args)));
 		}
 	}
+
+	/++
+		Runs the given delegate inside a database transaction. If the delegate throws an exception, the transaction is rolled back, and if it completes without throwing, the transaction is committed.
+
+		History:
+			Added December 11, 2026
+	+/
+	void withTransaction(scope void delegate() dg) {
+		return dli.db.withTransaction(dg);
+	}
 }
 
 /++
@@ -499,6 +530,24 @@ unittest {
 
 	main(); // remove from docs
 }
+
+package struct ParsedInterpolatedQuery {
+	string sql;
+	Variant[] args;
+
+	this(Args...)(arsd.core.InterpolationHeader ihead, Args args, arsd.core.InterpolationFooter ifoot) {
+		sql = sqlFromInterpolatedArgs!Args(true);
+		this.args = variantsFromInterpolatedArgs(args);
+	}
+}
+
+/+
+// won't parse on older compilers
+unittest {
+	import arsd.core;
+	writeln(ParsedInterpolatedQuery(i"foo $(5)").sql);
+}
++/
 
 private Variant[] variantsFromInterpolatedArgs(Args...)(Args args) {
 	Variant[] ret;
@@ -530,7 +579,7 @@ private Variant[] variantsFromInterpolatedArgs(Args...)(Args args) {
 
 			} else static assert(0);
 		}
-		// FIXME: iraw and sql!"" too and VALUES
+		// FIXME: iraw("") and sql!"" too and VALUES. if it is sql!"" it should be concatted at compile time.
 		else
 			ret ~= Variant(arg);
 	}
@@ -538,10 +587,25 @@ private Variant[] variantsFromInterpolatedArgs(Args...)(Args args) {
 	return ret;
 }
 
-private string sqlFromInterpolatedArgs(Args...)() {
+// might not keep this idk
+// see ~/test/isqltest.d
+alias isql = arsd.core.InterpolatedLiteral;
+
+string sqlFromInterpolatedArgs(Args...)(bool useNumberFormat = false) {
 	string ret;
 
 	import arsd.core;
+
+	int num;
+	string nextPlaceholder() {
+		if(useNumberFormat) {
+			char[8] buffer;
+			auto n = intToString(++num, buffer[]);
+			return cast(string)("$" ~ n);
+		} else {
+			return "?";
+		}
+	}
 
 	foreach(arg; Args) {
 		static if(is(arg == InterpolationHeader))
@@ -570,7 +634,7 @@ private string sqlFromInterpolatedArgs(Args...)() {
 					static if(is(value == sql_!code, string code)) {
 						ret ~= code;
 					} else {
-						ret ~= "?";
+						ret ~= nextPlaceholder();
 					}
 				}
 				ret ~= ")";
@@ -579,7 +643,7 @@ private string sqlFromInterpolatedArgs(Args...)() {
 		}
 		// FIXME: iraw and sql_!"" too
 		else
-			ret ~= "?";
+			ret ~= nextPlaceholder();
 	}
 
 	return ret;
@@ -611,6 +675,10 @@ struct AssociatedDatabaseDatum(alias queryMetadata, string name, string file, si
 	}
 
 	DatabaseDatum datum;
+
+	auto toArsdJsvar()() {
+		return datum.toArsdJsvar();
+	}
 
 	bool isNull() {
 		return datum.isNull();
@@ -658,6 +726,21 @@ class QueryResultRow(alias queryMetadata) {
 
 	AssociatedDatabaseDatum!(queryMetadata, name, file, line) opDispatch(string name, string file = __FILE__, size_t line = __LINE__)() if(name != "__dtor") {
 		return typeof(return)(row[name]);
+	}
+
+	/++
+		Converts the entire row to a struct, based on the struct's member names and types, which are assumed to match the query result.
+
+		History:
+			Added September 18, 2026
+	+/
+	T to(T, string file = __FILE__, size_t line = __LINE__)() if(is(T == struct)) {
+		T t;
+		foreach(memberName; __traits(allMembers, T)) {
+			// FIXME: what if it is null? or optional? or renamed? or compatible type?
+			__traits(getMember, t, memberName) = this.opDispatch!(memberName, file, line).get!(typeof(__traits(getMember, T, memberName)), file, line);
+		}
+		return t;
 	}
 
 	// i could support an opSlice. maybe opIndex tho it won't be CT bound checked w/o a ct!0 thing
@@ -719,11 +802,13 @@ class QueryMetadata(string q, string file_, size_t line_) : QueryMetadataBase {
 	override size_t line() const { return line_; }
 }
 
+// FIXME: mock query replies too, i can do that.....
 version(unittest)
 class MockDatabase : Database {
 	void startTransaction() {}
 	string sysTimeToValue(SysTime s) { return null; }
 	bool isAlive() { return true; }
+	SqlState sqlState(ResultSet rs) { return SqlState.init; }
 
 	ResultSet queryImpl(string sql, Variant[] args...) {
 		return new PredefinedResultSet(null, null);
@@ -756,6 +841,36 @@ auto sql(string s)() {
 }
 
 private struct sql_(string s) { }
+
+/++
+	History:
+		Added September 18, 2026
++/
+class DatabaseSchemaValidationException : arsd.core.ArsdExceptionBase {
+	this(string operation, string dbType, string dType, string fieldName, string file, size_t line) {
+		if(dType == "intDecimal")
+			dType = "int";
+		if(dbType == "intDecimal")
+			dbType = "int";
+		this.fieldName = fieldName;
+		this.dbType = dbType;
+		this.dType = dType;
+		super(operation, file, line);
+	}
+
+	string fieldName;
+	string dbType;
+	string dType;
+
+	override void getAdditionalPrintableInformation(scope void delegate(string name, in char[] value) sink) const {
+		sink("fieldName", fieldName);
+		sink("dbType", dbType);
+		sink("dType", dType);
+		sink("file", file);
+		import arsd.conv;
+		sink("line", to!string(line));
+	}
+}
 
 /++
 	A ConnectionPool manages a set of shared connections to a database.
@@ -795,72 +910,11 @@ class ConnectionPool(alias connectionFactory) : ConnectionPoolBase {
 		bool succeeded = true;
 
 		import arsd.postgres; // FIXME is this really postgres only? looks like sqlite has no similar function... maybe make a view then sqlite3_table_column_metadata ?
-		static assert(is(DriverType == PostgreSql), "Only implemented for postgres right now");
-
-		int count;
-		import arsd.core;
-		import arsd.conv;
-		foreach(q; registeredQueries) {
-			//writeln(q.file, ":", q.line, " ", q.sql);
-			try {
-				try {
-					string dbSpecificSql;
-					int placeholderNumber = 1;
-					size_t lastCopied = 0;
-					foreach(idx, ch; q.sql) {
-						if(ch == '?') {
-							dbSpecificSql ~= q.sql[lastCopied .. idx];
-							lastCopied = idx + 1;
-							dbSpecificSql ~= "$" ~ to!string(placeholderNumber);
-							placeholderNumber++;
-						}
-					}
-					dbSpecificSql ~= q.sql[lastCopied .. $];
-					// FIXME: pipeline this
-					db.query("PREPARE thing_"~to!string(++count)~" AS " ~ dbSpecificSql);
-				} catch(Exception e) {
-					e.file = q.file;
-					e.line = q.line;
-					throw e;
-					// continue;
-				}
-				//  this mysql function looks about right: https://dev.mysql.com/doc/c-api/8.0/en/mysql-stmt-result-metadata.html
-				// could maybe emulate by trying it in a rolled back transaction though.
-				auto desca = describePrepared(db,"thing_"~arsd.conv.to!string(count));
-				LimitedVariant[string] byName;
-				foreach(col; desca.result) {
-					byName[col.fieldName] = col.type.storage;
-				}
-
-				foreach(name; q.names) {
-					if(name.name !in byName)
-						throw ArsdException!"you reference unknown field"(name.name, name.file, name.line);
-					if(name.assumedType.length == 0)
-						continue;
-					if(byName[name.name].contains != name.sampleData.contains)
-						throw ArsdException!"type mismatch"(
-							name.name,
-							arsd.conv.to!string(byName[name.name].contains),
-							arsd.conv.to!string(name.sampleData.contains),
-							name.file,
-							name.line,
-						);
-
-					// i think this is redundant
-					if(name.assumedType.length && name.actualType.length && name.actualType != name.assumedType) {
-						throw ArsdException!"usage mismatch"(name.assumedType, name.actualType, name.file, name.line);
-					}
-				}
-			} catch(Exception e) {
-				writeln(e.toString());
-				succeeded = false;
-			}
+		static if(is(DriverType == PostgreSql)) {
+			return db.checkQueries(registeredQueries());
+		} else {
+			static assert(0, "Only implemented for postgres right now");
 		}
-
-		if(!succeeded)
-			writeln("db check failed.");
-
-		return succeeded;
 	}
 
 	/++
@@ -874,6 +928,14 @@ class ConnectionPool(alias connectionFactory) : ConnectionPoolBase {
 
 		return PooledConnection!(unsharedThis)(toUse, cast(unsharedThis) this);
 	}
+
+	/++
+		Convenience alias for the type of the connection returned by [get]. Note this type is non-copyable, so if you want to use it as a function parameter, use `ref` (perhaps with `scope`). Be sure not to store or escape the reference beyond the function's lifetime.
+
+		History:
+			Added December 11, 2026
+	+/
+	public alias T = PooledConnection!(unsharedThis);
 }
 
 /++
