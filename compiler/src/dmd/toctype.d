@@ -91,7 +91,7 @@ extern (C++) type* Type_toCtype(Type t)
     static type* visitSArray(TypeSArray t)
     {
         auto ta = type_static_array(t.dim.toInteger(), Type_toCtype(t.next));
-        ta.Tty |= ta.Tnext.Tty & mTYconst;
+        ta.Tty |= ta.Tnext.Tty & (mTYconst | mTYimmutable);
         return ta;
     }
 
