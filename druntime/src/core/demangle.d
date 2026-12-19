@@ -1356,6 +1356,7 @@ pure @safe:
             auto n = decodeNumber();
             match( '_' );
             put( '"' );
+            bool justElided;
             foreach (i; 0..n)
             {
                 auto a = ascii2hex( front ); popFront();
@@ -1364,6 +1365,13 @@ pure @safe:
                 if (' ' <= v && v <= '~')   // ASCII printable
                 {
                     put(v);
+                    justElided = false;
+                }
+                else if (forBacktrace)
+                {
+                    if(!justElided)
+                        put(" ");
+                    justElided = true;
                 }
                 else
                 {
@@ -1699,6 +1707,7 @@ pure @safe:
         auto n = hasNumber ? decodeNumber() : 0;
         auto beg = pos;
         match( "__T" );
+
         parseLName();
         put( "!(" );
         parseTemplateArgs();
@@ -2005,7 +2014,41 @@ char[] demangle(return scope const(char)[] buf, return scope char[] dst = null, 
     // non-D mangled names
     if (buf.length < 2 || !(buf[0] == 'D' || buf[0..2] == "_D"))
         return d.dst.copyInput(buf);
-    return d.demangleName();
+    auto ret = d.demangleName();
+    if(forBacktrace) {
+        // kinda hacky sure but try to clean up some of this IES spam
+        auto orig = ret;
+        ret = ret.replace("core.interpolation", "");
+        if(ret is orig)
+            return ret; // short circuit; nothing was replaced in first pass so no need for future passes since we know they won't be there
+        ret = ret.replace(".InterpolatedLiteral!(", "(i");
+        ret = ret.replace(".InterpolatedExpression!(", "$(");
+
+        ret = ret.replace(".InterpolatedExpression", "");
+        ret = ret.replace(".InterpolatedLiteral", "");
+        ret = ret.replace(".InterpolationHeader", "");
+        ret = ret.replace(".InterpolationFooter", "");
+    }
+    return ret;
+}
+
+private
+char[] replace(char[] haystack, const(char)[] needle, const(char)[] replacement) @safe pure nothrow {
+    char[] ret;
+    if(haystack.length < needle.length || needle.length == 0)
+        return haystack;
+    if(haystack == needle)
+        return replacement.dup;
+    size_t lastCopied;
+    for(size_t i = 0; i < haystack.length - needle.length + 1; i++) {
+        if(haystack[i .. i + needle.length] == needle) {
+            ret ~= haystack[lastCopied .. i];
+            ret ~= replacement;
+            lastCopied = i + needle.length;
+            i += needle.length - 1;
+        }
+    }
+    return ret is null ? haystack : ret;
 }
 
 /**

@@ -327,7 +327,8 @@ private:
     {
         char[2048] demangleBuf=void;
 
-        auto res = formatStackFrame(pc);
+        auto res = "  ";
+        res ~= formatStackFrame(pc);
         res ~= " in ";
         const(char)[] tempSymName = symName[0 .. strlen(symName)];
         // Deal with dmd mangling of long names for OMF 32 bits builds
@@ -337,7 +338,7 @@ private:
             size_t decodeIndex = 0;
             tempSymName = decodeDmdString(tempSymName, decodeIndex);
         }
-        res ~= demangle(tempSymName, demangleBuf);
+        res ~= demangle(tempSymName, demangleBuf, null, true);
         return res;
     }
 

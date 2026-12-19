@@ -70,6 +70,8 @@ struct HdrGenState
 
     bool declstring; // set while declaring alias for string,wstring or dstring
     EnumDeclaration inEnumDecl;
+
+    bool skipQuoteStrings;
 }
 
 enum TEST_EMIT_ALL = 0;
@@ -2240,7 +2242,8 @@ private void expressionPrettyPrint(Expression e, ref OutBuffer buf, ref HdrGenSt
 
     void visitString(StringExp e)
     {
-        buf.writeByte('"');
+        if (!hgs.skipQuoteStrings)
+            buf.writeByte('"');
         const o = buf.length;
         foreach (i; 0 .. e.len)
         {
@@ -2248,9 +2251,11 @@ private void expressionPrettyPrint(Expression e, ref OutBuffer buf, ref HdrGenSt
         }
         if (hgs.ddoc)
             escapeDdocString(buf, o);
-        buf.writeByte('"');
-        if (e.postfix)
-            buf.writeByte(e.postfix);
+        if (!hgs.skipQuoteStrings) {
+            buf.writeByte('"');
+            if (e.postfix)
+                buf.writeByte(e.postfix);
+        }
     }
 
     void visitInterpolation(InterpExp e)
@@ -3119,15 +3124,27 @@ void toCBufferInstance(const TemplateInstance ti, ref OutBuffer buf, bool qualif
     HdrGenState hgs;
     hgs.fullQual = qualifyTypes;
 
+    auto name = ti.name.toChars();
+    if(strcmp(name, "InterpolatedLiteral") == 0) {
+    	// for the ies message hack here, remember it ALWAYS goes literal, expression, T...
+        buf.writestring("i\"\"");
+    } else if(strcmp(name, "InterpolatedExpression") == 0) {
+        buf.writestring("$(");
+	hgs.skipQuoteStrings = true;
+        tiargsToBuffer(cast() ti, buf, hgs, false);
+	hgs.skipQuoteStrings = false;
+        buf.writestring(")");
+    } else {
     /+
     if(auto udr = ti.userDefinedRepresentation)
     {
         buf.writestring(udr);
     } else {
     +/
-        buf.writestring(ti.name.toChars());
+        buf.writestring(name);
         tiargsToBuffer(cast() ti, buf, hgs);
     // }
+    }
 }
 
 void toCBuffer(const Initializer iz, ref OutBuffer buf, ref HdrGenState hgs)
@@ -3724,9 +3741,10 @@ private void dumpTemplateInstance(TemplateInstance ti, ref OutBuffer buf, ref Hd
 
 }
 
-private void tiargsToBuffer(TemplateInstance ti, ref OutBuffer buf, ref HdrGenState hgs)
+private void tiargsToBuffer(TemplateInstance ti, ref OutBuffer buf, ref HdrGenState hgs, bool includeBang = true)
 {
-    buf.writeByte('!');
+    if (includeBang)
+        buf.writeByte('!');
     if (ti.nest)
     {
         buf.writestring("(...)");
