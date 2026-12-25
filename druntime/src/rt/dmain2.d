@@ -164,6 +164,7 @@ extern (C) int rt_term()
         thread_joinAll();
         rt_moduleDtor();
         gc_term();
+        version (FreeStanding) {} else // rt_init skips thread_init too
         thread_term();
         return 1;
     }
