@@ -72,19 +72,43 @@ else version (WebAssembly)
 else version (FreeStanding)
 {
     import core.internal.container.array;
-    void initSections() nothrow @nogc {}
-    void finiSections() nothrow @nogc {}
+    import core.stdc.stdlib : malloc, free, abort;
+
+    struct ModuleReference {
+        ModuleReference* next;
+        immutable(ModuleInfo)* mod;
+    }
+    extern (C) __gshared ModuleReference* _Dmodule_ref;
+    private __gshared SectionGroup globalSectionGroup;
+
+    void initSections() nothrow @nogc @system
+    {
+        size_t n;
+        for (auto m = _Dmodule_ref; m; m = m.next) n++;
+        if (n == 0) return;
+        auto p = cast(immutable(ModuleInfo)**) malloc(n * (void*).sizeof);
+        if (!p) abort();
+        size_t i;
+        for (auto m = _Dmodule_ref; m; m = m.next) p[i++] = m.mod;
+        globalSectionGroup.modules = cast(immutable(ModuleInfo*)[]) p[0 .. n];
+        globalSectionGroup.moduleGroup = ModuleGroup(globalSectionGroup.modules);
+    }
+    void finiSections() nothrow @nogc @system
+    {
+        free(cast(void*) globalSectionGroup.modules.ptr);
+        globalSectionGroup = SectionGroup.init;
+    }
     Array!(void[])* initTLSRanges() nothrow @nogc { return null; }
     void finiTLSRanges(Array!(void[])*) nothrow @nogc {}
     void scanTLSRanges(Array!(void[])*, scope void delegate(void* pstart, void* pend) nothrow dg) nothrow {}
 
     //struct FuncTable {}
     struct SectionGroup {
-    	static int opApply(int delegate(ref SectionGroup sg)) {
-		return 0;
+    	static int opApply(scope int delegate(ref SectionGroup sg) dg) {
+		return dg(globalSectionGroup);
 	}
-    	static int opApplyReverse(int delegate(ref SectionGroup sg)) {
-		return 0;
+    	static int opApplyReverse(scope int delegate(ref SectionGroup sg) dg) {
+		return dg(globalSectionGroup);
 	}
 	immutable(ModuleInfo*)[] modules;
 	ModuleGroup moduleGroup;
