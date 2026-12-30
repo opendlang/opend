@@ -149,6 +149,26 @@ void test5()
     assert(result == "A");
 }
 
+// Returning through alias this converts the value without copying the struct.
+struct Wrapper
+{
+    @disable this(ref Wrapper);
+    int value;
+    alias value this;
+}
+
+int unwrap(ref Wrapper w)
+{
+    return w;
+}
+
+void test6()
+{
+    Wrapper w;
+    w.value = 42;
+    assert(unwrap(w) == 42);
+}
+
 void main()
 {
     test1();
@@ -156,4 +176,5 @@ void main()
     test3();
     test4();
     test5();
+    test6();
 }
