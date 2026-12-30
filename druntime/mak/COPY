@@ -243,6 +243,7 @@ COPY=\
 	$(IMPDIR)\core\sys\linux\syscall.d \
 	$(IMPDIR)\core\sys\linux\termios.d \
 	$(IMPDIR)\core\sys\linux\time.d \
+	$(IMPDIR)\core\sys\linux\sys\timerfd.d \
 	$(IMPDIR)\core\sys\linux\timerfd.d \
 	$(IMPDIR)\core\sys\linux\tipc.d \
 	$(IMPDIR)\core\sys\linux\unistd.d \

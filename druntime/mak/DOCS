@@ -215,6 +215,7 @@ DOCS=\
 	$(DOCDIR)\core_sys_linux_string.html \
 	$(DOCDIR)\core_sys_linux_termios.html \
 	$(DOCDIR)\core_sys_linux_time.html \
+	$(DOCDIR)\core_sys_linux_sys_timerfd.html \
 	$(DOCDIR)\core_sys_linux_timerfd.html \
 	$(DOCDIR)\core_sys_linux_tipc.html \
 	$(DOCDIR)\core_sys_linux_unistd.html \
