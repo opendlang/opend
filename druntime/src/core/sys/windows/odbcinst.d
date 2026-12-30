@@ -11,7 +11,10 @@ version (Windows):
 
 version (ANSI) {} else version = Unicode;
 
-import etc.c.odbc.sql;
+//import etc.c.odbc.sql;
+
+private alias SQLRETURN = short;
+
 import core.sys.windows.windef;
 
 /*  FIXME: The Unicode/Ansi functions situation is a mess. How do the xxxA
