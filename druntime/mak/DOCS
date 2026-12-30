@@ -482,10 +482,6 @@ DOCS=\
 	$(DOCDIR)\core_sys_windows_shlobj.html \
 	$(DOCDIR)\core_sys_windows_shlwapi.html \
 	$(DOCDIR)\core_sys_windows_snmp.html \
-	$(DOCDIR)\core_sys_windows_sql.html \
-	$(DOCDIR)\core_sys_windows_sqlext.html \
-	$(DOCDIR)\core_sys_windows_sqltypes.html \
-	$(DOCDIR)\core_sys_windows_sqlucode.html \
 	$(DOCDIR)\core_sys_windows_stacktrace.html \
 	$(DOCDIR)\core_sys_windows_subauth.html \
 	$(DOCDIR)\core_sys_windows_tlhelp32.html \

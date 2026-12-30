@@ -503,10 +503,6 @@ SRCS=\
 	src\core\sys\windows\shlobj.d \
 	src\core\sys\windows\shlwapi.d \
 	src\core\sys\windows\snmp.d \
-	src\core\sys\windows\sql.d \
-	src\core\sys\windows\sqlext.d \
-	src\core\sys\windows\sqltypes.d \
-	src\core\sys\windows\sqlucode.d \
 	src\core\sys\windows\sspi.d \
 	src\core\sys\windows\stacktrace.d \
 	src\core\sys\windows\stat.d \

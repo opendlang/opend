@@ -509,10 +509,6 @@ COPY=\
 	$(IMPDIR)\core\sys\windows\shlobj.d \
 	$(IMPDIR)\core\sys\windows\shlwapi.d \
 	$(IMPDIR)\core\sys\windows\snmp.d \
-	$(IMPDIR)\core\sys\windows\sql.d \
-	$(IMPDIR)\core\sys\windows\sqlext.d \
-	$(IMPDIR)\core\sys\windows\sqltypes.d \
-	$(IMPDIR)\core\sys\windows\sqlucode.d \
 	$(IMPDIR)\core\sys\windows\sspi.d \
 	$(IMPDIR)\core\sys\windows\stacktrace.d \
 	$(IMPDIR)\core\sys\windows\stat.d \
