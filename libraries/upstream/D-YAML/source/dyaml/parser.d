@@ -587,7 +587,8 @@ final class Parser
                 assert(false, "Scanner must handle unsupported escapes");
             }
 
-            return notInPlace is null ? appender.data : notInPlace;
+            // never return null, even if it was an empty string
+            return notInPlace is null ? (appender.data.length ? appender.data : "") : notInPlace;
         }
 
         /**
