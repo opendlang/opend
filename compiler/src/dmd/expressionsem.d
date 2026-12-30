@@ -780,7 +780,6 @@ private Expression callCpCtor(Scope* sc, Expression e, Type destinationType)
             Expression de = new DeclarationExp(e.loc, tmp);
             Expression ve = new VarExp(e.loc, tmp);
             de.type = Type.tvoid;
-            ve.type = e.type;
             return Expression.combine(de, ve);
         }
     }
