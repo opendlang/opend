@@ -460,7 +460,6 @@ SRCS=\
 	src\core\sys\windows\objidl.d \
 	src\core\sys\windows\objsafe.d \
 	src\core\sys\windows\ocidl.d \
-	src\core\sys\windows\odbcinst.d \
 	src\core\sys\windows\ole.d \
 	src\core\sys\windows\ole2.d \
 	src\core\sys\windows\ole2ver.d \

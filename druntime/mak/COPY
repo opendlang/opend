@@ -466,7 +466,6 @@ COPY=\
 	$(IMPDIR)\core\sys\windows\objidl.d \
 	$(IMPDIR)\core\sys\windows\objsafe.d \
 	$(IMPDIR)\core\sys\windows\ocidl.d \
-	$(IMPDIR)\core\sys\windows\odbcinst.d \
 	$(IMPDIR)\core\sys\windows\ole.d \
 	$(IMPDIR)\core\sys\windows\ole2.d \
 	$(IMPDIR)\core\sys\windows\ole2ver.d \

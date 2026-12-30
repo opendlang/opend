@@ -445,7 +445,6 @@ DOCS=\
 	$(DOCDIR)\core_sys_windows_objidl.html \
 	$(DOCDIR)\core_sys_windows_objsafe.html \
 	$(DOCDIR)\core_sys_windows_ocidl.html \
-	$(DOCDIR)\core_sys_windows_odbcinst.html \
 	$(DOCDIR)\core_sys_windows_ole.html \
 	$(DOCDIR)\core_sys_windows_ole2.html \
 	$(DOCDIR)\core_sys_windows_oleacc.html \

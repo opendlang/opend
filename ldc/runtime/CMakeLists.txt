@@ -183,6 +183,24 @@ list(REMOVE_ITEM DRUNTIME_D
     ${DRUNTIME_D_OPENBSD} ${DRUNTIME_D_POSIX}   ${DRUNTIME_D_SOLARIS}
     ${DRUNTIME_D_WINDOWS} ${DRUNTIME_D_WASI}
 )
+
+# remove legacy compatibility things, these just break the build if you import to point to something better
+list(REMOVE_ITEM DRUNTIME_D
+    ${RUNTIME_DIR}/src/core/sys/windows/sql.d
+    ${RUNTIME_DIR}/src/core/sys/windows/sqlext.d
+    ${RUNTIME_DIR}/src/core/sys/windows/sqltypes.d
+    ${RUNTIME_DIR}/src/core/sys/windows/sqlucode.d
+    ${RUNTIME_DIR}/src/core/sys/windows/odbcinst.d
+
+)
+list(REMOVE_ITEM DRUNTIME_D_WINDOWS
+    ${RUNTIME_DIR}/src/core/sys/windows/sql.d
+    ${RUNTIME_DIR}/src/core/sys/windows/sqlext.d
+    ${RUNTIME_DIR}/src/core/sys/windows/sqltypes.d
+    ${RUNTIME_DIR}/src/core/sys/windows/sqlucode.d
+    ${RUNTIME_DIR}/src/core/sys/windows/odbcinst.d
+)
+
 if("${TARGET_SYSTEM}" MATCHES "Windows")
     list(APPEND DRUNTIME_D ${DRUNTIME_D_WINDOWS})
 elseif("${TARGET_SYSTEM}" MATCHES "UNIX")
